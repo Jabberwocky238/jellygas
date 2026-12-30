@@ -1,0 +1,38 @@
+; The sum of i below n, as i32: one that does not fit goes on as f64.
+;! sum(0) = 0.0
+;! sum(10) = 45.0
+;! sum(65536) = 2147450880.0 exits 0
+;! sum(65537) = 2147516416.0 exits 1
+;! sum(-1) = 0.0
+;! sum(1000000) fuel 100 = trap out of fuel
+;! sum(10) fuel 13 = 45.0
+;! sum(10) fuel 12 = 45.0
+;! sum(10) fuel 11 = trap out of fuel
+
+fn sum(r0: i32) -> f64 {
+  reg r1, r2, r3: i32
+  reg r4, r5: f64
+  reg r6: bool
+
+  const r3, 1
+loop:
+  lt r6, r1, r0
+  ifnot r6, done
+  add.try r2, r2, r1, wide
+  add r1, r1, r3
+  jump loop
+done:
+  float r4, r2
+  ret r4
+
+; On as f64 from where it did not fit
+wide:
+  float r4, r2
+wide.loop:
+  float r5, r1
+  add r4, r4, r5
+  add r1, r1, r3
+  lt r6, r1, r0
+  if r6, wide.loop
+  ret r4
+}

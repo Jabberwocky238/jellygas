@@ -1,0 +1,115 @@
+; Calls: recursion, a trap that goes through callers, more arguments than there are registers for them.
+;! fib(20) = 6765
+;! fib(20) fuel 1000 = trap out of fuel
+;! even(500) = true
+;! even(501) = false
+;! even(100000) = trap stack overflow
+;! outer(7, 2) = 13
+;! outer(7, 0) = trap divide by zero
+;! ten() = 5432109876
+;! "main, really"(4) = 16.0
+
+fn fib(r0: i32) -> i32 {
+  reg r1, r2, r3: i32
+  reg r4: bool
+  const r1, 2
+  lt r4, r0, r1
+  if r4, small
+  const r2, 1
+  sub r2, r0, r2
+  call r2, fib, r2
+  sub r3, r0, r1
+  call r3, fib, r3
+  add r0, r2, r3
+small:
+  ret r0
+}
+
+fn even(r0: i32) -> bool {
+  reg r1: i32
+  reg r2: bool
+  eq r2, r0, r1
+  if r2, yes
+  const r1, 1
+  sub r0, r0, r1
+  call r2, odd, r0
+yes:
+  ret r2
+}
+
+fn odd(r0: i32) -> bool {
+  reg r1: i32
+  reg r2: bool
+  eq r2, r0, r1
+  if r2, no
+  const r1, 1
+  sub r0, r0, r1
+  call r2, even, r0
+  ret r2
+no:
+  const r2, false
+  ret r2
+}
+
+fn outer(r0: i64, r1: i64) -> i64 {
+  reg r2: i64
+  call r2, inner, r0, r1
+  add r2, r2, r2
+  add r2, r2, r0
+  ret r2
+}
+
+fn inner(r0: i64, r1: i64) -> i64 {
+  div r0, r0, r1
+  ret r0
+}
+
+fn ten() -> i64 {
+  reg r0, r1, r2, r3, r4, r5, r6, r7, r8, r9: i64
+  const r0, 0
+  const r1, 1
+  const r2, 2
+  const r3, 3
+  const r4, 4
+  const r5, 5
+  const r6, 6
+  const r7, 7
+  const r8, 8
+  const r9, 9
+  call r0, digits, r5, r4, r3, r2, r1, r0, r9, r8, r7, r6
+  ret r0
+}
+
+fn digits(r0: i64, r1: i64, r2: i64, r3: i64, r4: i64, r5: i64, r6: i64, r7: i64, r8: i64, r9: i64) -> i64 {
+  reg r10: i64
+  const r10, 10
+  mul r0, r0, r10
+  add r0, r0, r1
+  mul r0, r0, r10
+  add r0, r0, r2
+  mul r0, r0, r10
+  add r0, r0, r3
+  mul r0, r0, r10
+  add r0, r0, r4
+  mul r0, r0, r10
+  add r0, r0, r5
+  mul r0, r0, r10
+  add r0, r0, r6
+  mul r0, r0, r10
+  add r0, r0, r7
+  mul r0, r0, r10
+  add r0, r0, r8
+  mul r0, r0, r10
+  add r0, r0, r9
+  ret r0
+}
+
+fn "main, really"(r0: f32) -> f32 {
+  call r0, "\"square\"", r0
+  ret r0
+}
+
+fn "\"square\""(r0: f32) -> f32 {
+  mul r0, r0, r0
+  ret r0
+}

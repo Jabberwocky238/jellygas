@@ -1,0 +1,121 @@
+; Loops of other shapes: one in another, one entered in two ways, one without an end, a guard that holds until it does not, a start that is a loop.
+;! table(12, 12) = 6084
+;! table(0, 5) = 0
+;! two(true, 10) = 10
+;! two(false, 10) = 11
+;! forever() fuel 1000 = trap out of fuel
+;! guarded(100, 50) = 1050 exits 1
+;! guarded(100, 1000) = 100 exits 0
+;! down(5) = 0
+;! swap(3, 1, 2) = 2
+;! swap(4, 1, 2) = 1
+;! never(1) = trap unreachable
+;! never(0) = 5
+
+fn table(r0: i32, r1: i32) -> i32 {
+  reg r2, r3, r4, r5, r6: i32
+  reg r7: bool
+  const r6, 1
+rows:
+  lt r7, r2, r0
+  ifnot r7, done
+  add r2, r2, r6
+  const r3, 0
+columns:
+  lt r7, r3, r1
+  ifnot r7, rows
+  add r3, r3, r6
+  mul r4, r2, r3
+  add r5, r5, r4
+  jump columns
+done:
+  ret r5
+}
+
+fn two(r0: bool, r1: i32) -> i32 {
+  reg r2, r3: i32
+  reg r4: bool
+  const r3, 1
+  if r0, second
+first:
+  add r2, r2, r3
+second:
+  le r4, r1, r2
+  ifnot r4, first
+  ifnot r0, more
+  ret r2
+more:
+  add r2, r2, r3
+  ret r2
+}
+
+fn forever() -> i32 {
+here:
+  jump here
+}
+
+; Counts by 1, and by 20 from k on
+fn guarded(r0: i32, r1: i32) -> i32 {
+  reg r2, r3, r4, r5: i32
+  reg r6: bool
+  const r5, 1
+loop:
+  lt r6, r3, r0
+  ifnot r6, done
+  lt r6, r3, r1
+  guard r6, late
+  add r2, r2, r5
+on:
+  add r3, r3, r5
+  jump loop
+late:
+  const r4, 20
+  add r2, r2, r4
+  jump on
+done:
+  ret r2
+}
+
+fn down(r0: i32) -> i32 {
+  reg r1: i32
+  reg r2: bool
+  const r1, 1
+  sub r0, r0, r1
+  const r1, 0
+  ne r2, r0, r1
+  if r2, again
+  ret r0
+again:
+  const r1, 1
+  sub r0, r0, r1
+  const r1, 0
+  ne r2, r0, r1
+  if r2, again
+  ret r0
+}
+
+; Two registers change places each round
+fn swap(r0: i32, r1: i32, r2: i32) -> i32 {
+  reg r3, r4, r5: i32
+  reg r6: bool
+  const r4, 1
+loop:
+  mov r3, r1
+  mov r1, r2
+  mov r2, r3
+  sub r0, r0, r4
+  ne r6, r0, r5
+  if r6, loop
+  ret r1
+}
+
+fn never(r0: i32) -> i32 {
+  reg r1: i32
+  reg r2: bool
+  eq r2, r0, r1
+  if r2, fine
+  trap
+fine:
+  const r1, 5
+  ret r1
+}

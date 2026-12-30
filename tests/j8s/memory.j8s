@@ -1,0 +1,76 @@
+; The primes below n by a sieve of bytes, and what is at the edges of the memory.
+;! primes(100) = 25
+;! primes(10000) = 1229
+;! primes(70000) = trap out of bounds
+;! last(65532) = 0
+;! last(65533) = trap out of bounds
+;! last(-1) = trap out of bounds
+;! past(0) = trap out of bounds
+;! narrow(-2) = 65790
+;! floats(1.5, 0.1) = 1.6
+
+memory 65536
+
+fn primes(r0: i32) -> i32 {
+  reg r1, r2, r3, r4, r5: i32
+  reg r6: bool
+  const r1, 1
+  const r2, 2
+next:
+  lt r6, r2, r0
+  ifnot r6, done
+  load8.u r4, r2, 0
+  ne r6, r4, r5
+  if r6, on
+  add r3, r3, r1
+  add r4, r2, r2
+cross:
+  lt r6, r4, r0
+  ifnot r6, on
+  store8 r1, r4, 0
+  add r4, r4, r2
+  jump cross
+on:
+  add r2, r2, r1
+  jump next
+done:
+  ret r3
+}
+
+fn last(r0: i32) -> i32 {
+  load32 r0, r0, 0
+  ret r0
+}
+
+fn past(r0: i32) -> i32 {
+  load8 r0, r0, 65536
+  ret r0
+}
+
+; The bytes fe ff, as signed and as unsigned ones
+fn narrow(r0: i64) -> i64 {
+  reg r1: i32
+  reg r2, r3: i64
+  store16 r0, r1, 8
+  load8 r2, r1, 8
+  load16.u r3, r1, 8
+  add r2, r2, r3
+  load8.u r3, r1, 9
+  add r2, r2, r3
+  const r3, 3
+  add r2, r2, r3
+  ret r2
+}
+
+fn floats(r0: f64, r1: f32) -> f32 {
+  reg r2: i32
+  reg r3: f64
+  store64 r0, r2, 16
+  store32 r1, r2, 24
+  load64 r3, r2, 16
+  load32 r1, r2, 24
+  round r0, r1
+  add r3, r3, r0
+  round r1, r3
+  ret r1
+}
