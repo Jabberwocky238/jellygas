@@ -7,21 +7,16 @@ edition = "2024"
 publish = false
 
 [dependencies]
-mliruno = { version = "=0.3.26", default-features = false }
-functable = { version = "=0.3.2", default-features = false }
-libc = "0.2"
-clear-cache = "0.1"
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-region = "3"
+mliruno = { version = "=0.4.0-stage.1", default-features = false }
+functable = { version = "=0.4.0", default-features = false }
 
 # Code is generated for the architecture this is built for
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-mliruno = { version = "=0.3.26", default-features = false, features = ["dialect-x86"] }
+mliruno = { version = "=0.4.0-stage.1", default-features = false, features = ["dialect-x86"] }
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-mliruno = { version = "=0.3.26", default-features = false, features = ["dialect-aarch64"] }
+mliruno = { version = "=0.4.0-stage.1", default-features = false, features = ["dialect-aarch64"] }
 [target.'cfg(target_arch = "riscv64")'.dependencies]
-mliruno = { version = "=0.3.26", default-features = false, features = ["dialect-riscv"] }
+mliruno = { version = "=0.4.0-stage.1", default-features = false, features = ["dialect-riscv"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

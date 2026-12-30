@@ -4,7 +4,9 @@
 
 use core::cell::RefCell;
 
-use jellygas::{Access, Arena, B, Backend, Binary, Compare, Compiled, Context, Convert, Effect, Frame, FrameState, Fs, Graph, Host, Isa, Language, Loop, Node, Op, Overflowing, Rep, Slot, Unary, V};
+use jellygas::{
+    Access, B, Backend, Binary, Code as Installed, Compare, Context, Convert, Effect, Frame, FrameState, Fs, Graph, Host, Isa, Language, Left, Loop, Node, Op, Overflowing, Rep, Slot, Unary, V,
+};
 
 #[derive(Debug)]
 struct Toy;
@@ -82,9 +84,8 @@ extern "C" fn slow_sum(a: u64, b: u64) -> u64 {
 
 struct Code {
     cx: Box<Context>,
-    made: Compiled,
+    installed: Installed,
     at: *const u8,
-    _arena: Arena,
 }
 
 impl Code {
@@ -96,10 +97,10 @@ impl Code {
         thread_local! {
             static BACKEND: Backend = Isa::default().backend();
         }
-        let made = BACKEND.with(|b| b.compile(g, 3, &Self::host())).unwrap_or_else(|e| panic!("{e}\n{}", g.dump()));
-        let mut arena = Arena::default();
-        let at = arena.place(&made.code).expect("memory");
-        Self { cx: Box::new(Context::new(1_000_000)), made, at, _arena: arena }
+        let made = BACKEND.with(|b| b.compile(g, "f", 3, &Self::host())).unwrap_or_else(|e| panic!("{e}\n{}", g.dump()));
+        let mut installed = Installed::new().expect("a code cache");
+        let at = installed.install(made).expect("memory");
+        Self { cx: Box::new(Context::new(1_000_000)), installed, at }
     }
 
     fn run(&mut self, a: u64, b: u64) -> u64 {
@@ -109,9 +110,13 @@ impl Code {
 
     /// The exit it left by, and what the interpreter would find in the slots of its frame.
     fn left(&self, g: &G) -> (V, Vec<Option<(u64, Rep)>>) {
-        let e = &self.made.exits[usize::try_from(self.cx.exit - FIRST).expect("an exit")];
-        let slots = g.state(e.state).frames[0].slots.iter().map(|s| if let Slot::Value(v) = s { e.word(&self.cx, *v) } else { None }).collect();
-        (e.inst, slots)
+        let left = self.exit();
+        let slots = g.state(left.exit.state).frames[0].slots.iter().map(|s| if let Slot::Value(v) = s { left.word(&self.cx, *v) } else { None }).collect();
+        (left.exit.inst, slots)
+    }
+
+    fn exit(&self) -> Left<'_> {
+        self.installed.left(&self.cx).expect("an exit")
     }
 }
 
@@ -511,8 +516,7 @@ fn a_loop_runs_the_same_optimized_or_not_and_leaves_where_it_overflows() {
         // The check of k fails before the first round
         assert_eq!(code.run(1000, 1), RESUMED);
         assert_eq!(code.left(&g).1[..2], [Some((0, Rep::I32)); 2]);
-        let e = &code.made.exits[usize::try_from(code.cx.exit - FIRST).expect("an exit")];
-        assert_eq!(e.was.is_some(), optimize, "it says where it was moved from");
+        assert_eq!(code.exit().exit.was.is_some(), optimize, "it says where it was moved from");
     }
 }
 
@@ -590,7 +594,7 @@ fn nodes_of_the_language_become_the_engines_also_where_a_block_is_split() {
     let n = g.push(join, Op::Language(ToyNode::Untag(phi, read)), Rep::I64);
     g.push(join, Op::Return(n), Rep::None);
     g.optimize();
-    assert!(Isa::default().backend().compile(&g, 3, &Code::host()).is_err_and(|e| e.contains("not expanded")));
+    assert!(Isa::default().backend().compile(&g, "f", 3, &Code::host()).is_err_and(|e| e.contains("not expanded")));
     expand_toy(&mut g);
     g.verify().expect("a graph");
     g.optimize();
@@ -626,7 +630,7 @@ fn what_there_is_no_code_for_is_refused() {
         let fs = state(&mut g, &[]);
         let x = g.push(0, op(a, b, fs), rep);
         g.push(0, Op::Return(x), Rep::None);
-        Isa::default().backend().compile(&g, 3, &Code::host()).is_err()
+        Isa::default().backend().compile(&g, "f", 3, &Code::host()).is_err()
     };
     assert!(refused(Rep::F64, |a, b, _| Op::Binary(Binary::Rem, a, b)));
     assert!(refused(Rep::F64, |a, b, _| Op::Binary(Binary::Xor, a, b)));
@@ -637,19 +641,32 @@ fn what_there_is_no_code_for_is_refused() {
     assert!(!refused(Rep::F64, |a, b, _| Op::Binary(Binary::Mul, a, b)));
 }
 
-#[test]
-fn an_arena_takes_code_past_one_chunk() {
+fn gives(x: u64, first: u64) -> jellygas::Compiled {
     let mut g = G::default();
-    let a = g.push(0, Op::Param(1), Rep::I64);
-    g.push(0, Op::Return(a), Rep::None);
-    let code = Code::new(&g).made.code;
-    let mut arena = Arena::default();
-    let mut filler = code.clone();
-    filler.resize(700_000, 0);
-    let placed: Vec<_> = (0..4).map(|_| arena.place(&filler).expect("memory")).collect();
-    for (i, at) in placed.into_iter().enumerate() {
-        assert_eq!(at as usize % 16, 0);
-        let f: extern "C" fn(usize, usize, usize) -> usize = unsafe { core::mem::transmute(at) };
-        assert_eq!(f(0, i, 0), i);
-    }
+    let (a, x) = (g.push(0, Op::Param(1), Rep::I64), g.push(0, Op::Bits(x), Rep::I64));
+    let c = g.push(0, Op::Compare(Compare::Ne, a, x), Rep::Bool);
+    let fs = state(&mut g, &[x]);
+    g.push(0, Op::Check(c, true, fs), Rep::None);
+    g.push(0, Op::Return(x), Rep::None);
+    Isa::default().backend().compile(&g, "f", 3, &Host { first, ..Code::host() }).expect("code")
+}
+
+#[test]
+fn a_newer_code_is_reached_by_the_old_entry_and_every_exit_is_found() {
+    let mut code = Installed::new().expect("a code cache");
+    assert!(code.entry("f").is_none());
+    let old = code.install(gives(1, 0)).expect("memory");
+    let next = code.next_exit();
+    assert_eq!(next, 1);
+    assert!(code.install(gives(2, 0)).is_err(), "the exit 0 is taken");
+    let mut cx = Box::new(Context::new(1000));
+    let f: extern "C" fn(*mut Context, u64, u64) -> u64 = unsafe { core::mem::transmute(old) };
+    assert_eq!(f(&raw mut *cx, 0, 0), 1);
+    code.install(gives(2, next)).expect("memory");
+    assert_eq!(code.entry("f"), Some(old));
+    assert_eq!(f(&raw mut *cx, 0, 0), 2);
+    assert_eq!((f(&raw mut *cx, 2, 0), cx.exit), (RESUMED, 1));
+    assert!(code.left(&cx).is_some());
+    cx.exit = 2;
+    assert!(code.left(&cx).is_none(), "there is no such exit");
 }

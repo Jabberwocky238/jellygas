@@ -4,11 +4,9 @@
 //! looks are the embedder's, who gives them as a [`Language`].
 //!
 //! The way of a function: the embedder builds a [`Graph`] from its bytecode, [`Graph::optimize`]s it, [`Graph::expand`]s its own nodes into those of the
-//! engine, and has a [`Backend`] [`compile`](Backend::compile) it. An [`Arena`] holds the code while it runs.
+//! engine, and has a [`Backend`] [`compile`](Backend::compile) it. [`Code`] holds what runs, and knows its exits.
 
-#[cfg(target_arch = "aarch64")]
-mod a64;
-mod arena;
+mod code;
 mod expand;
 mod graph;
 mod lower;
@@ -19,10 +17,10 @@ mod order;
 mod unit;
 mod verify;
 
-pub use arena::Arena;
+pub use code::{Code, Left};
 pub use expand::Cursor;
 pub use graph::{Block, Frame, FrameState, Graph, Inst, Language, Loop, Object, Slot};
-pub use lower::{Compiled, Context, Exit, Host};
-pub use native::{Backend, Isa};
+pub use lower::{Context, Exit, Host};
+pub use native::{Backend, Compiled, Isa};
 pub use op::{Access, B, Binary, Compare, Convert, Effect, Fs, Node, Op, Overflowing, Rep, Unary, V};
 pub use verify::Invalid;

@@ -4,6 +4,7 @@ use core::mem::offset_of;
 
 use mliruno::context::{BlockId, Ty, ValueId};
 use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
+use mliruno::target::{ExitType, ExitValue};
 
 use crate::order::Order;
 use crate::unit::{self, Unit as Out};
@@ -17,7 +18,7 @@ pub struct Context {
     pub budget: i64,
     /// The exit machine code left by last: `Host::first` and its index.
     pub exit: u64,
-    /// What it had in its values then ([`Exit::word`]).
+    /// What it had in its values then ([`Left::word`](crate::Left::word)).
     pub values: [u64; Self::VALUES],
 }
 
@@ -40,16 +41,10 @@ pub struct Host {
     pub first: u64,
 }
 
-#[derive(Debug)]
-pub struct Compiled {
-    pub code: Vec<u8>,
-    pub exits: Vec<Exit>,
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Saved {
     Bits(u64),
-    /// In `Context::values`.
+    /// By the index of the machine code's value.
     At(usize),
 }
 
@@ -66,13 +61,29 @@ pub struct Exit {
 }
 
 impl Exit {
+    /// What the machine code writes to the context when it leaves here, as the `n`-th exit of its block.
+    pub(crate) fn machine(&self, n: u32) -> mliruno::target::Exit {
+        let written = self.values.iter().filter_map(|&(_, rep, saved)| if let Saved::At(i) = saved { Some((rep, i)) } else { None });
+        written.fold(mliruno::target::Exit::new(n), |exit, (rep, i)| {
+            let ty = match rep {
+                Rep::Bool | Rep::None => ExitType::Int(1),
+                Rep::I32 => ExitType::Int(32),
+                Rep::I64 | Rep::Word => ExitType::Int(64),
+                Rep::F32 => ExitType::Float(32),
+                Rep::F64 => ExitType::Float(64),
+            };
+            let at = u32::try_from(offset_of!(Context, values) + 8 * i).expect("a context of less than 4 GB");
+            exit.value(ExitValue::new(at, ty))
+        })
+    }
+
     /// The value `v`, which the exit's state reads: its bits, the high ones 0, and type.
-    pub fn word(&self, cx: &Context, v: V) -> Option<(u64, Rep)> {
+    pub(crate) fn word(&self, machine: &mliruno::target::Exit, cx: &Context, v: V) -> Option<(u64, Rep)> {
         let i = self.values.binary_search_by_key(&v, |x| x.0).ok()?;
         let (_, rep, saved) = self.values[i];
         let word = match saved {
             Saved::Bits(x) => x,
-            Saved::At(i) => cx.values[i],
+            Saved::At(i) => cx.values[(machine.values()[i].offset() as usize - offset_of!(Context, values)) / 8],
         };
         Some((word, rep))
     }
@@ -130,8 +141,8 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         }
         me.leave()?;
         let (hot, cold): (Vec<_>, Vec<_>) = (0..).zip(laid).partition(|&(b, _)| !g.block(b).cold);
-        let all = hot.into_iter().chain(cold).flat_map(|(_, x)| x).chain(core::mem::take(&mut me.aside)).collect();
-        me.out.lay_out(all);
+        let all = hot.into_iter().chain(cold).flat_map(|(_, x)| x).chain(core::mem::take(&mut me.aside)).collect::<Vec<_>>();
+        me.out.lay_out(&all);
         Ok((me.out, me.exits.into_iter().map(|(e, _)| e).collect()))
     }
 
@@ -232,7 +243,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
 
     #[expect(clippy::cast_possible_truncation, reason = "the low half is what is wanted")]
     fn int(&mut self, rep: Rep, bits: u64) -> ValueId {
-        if rep == Rep::I32 { self.out.int(32, (bits as u32).cast_signed().into()) } else { self.out.int(64, bits.cast_signed()) }
+        if rep == Rep::I32 { self.out.int(Ty::I32, (bits as u32).cast_signed().into()) } else { self.out.int(Ty::I64, bits.cast_signed()) }
     }
 
     fn constant(&mut self, rep: Rep, bits: u64) -> Lowering<ValueId> {
