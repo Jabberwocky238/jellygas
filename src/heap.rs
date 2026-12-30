@@ -39,6 +39,7 @@ impl Heap {
     }
 
     /// The field of an object of that record, which has it; `None` when the reference is to another or to nothing.
+    #[inline]
     pub(crate) fn field(&self, object: u64, record: u32, i: u32) -> Option<&Cell<u64>> {
         (object != 0 && self.word(object, 0).get() == u64::from(record)).then(|| self.word(object, Self::offset(i as usize).expect("a field")))
     }

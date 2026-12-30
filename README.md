@@ -66,7 +66,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | `backend` | `unit.rs` `lower.rs` `native.rs` `code.rs` |
 | `stack` | `stack.rs` |
 | `engine` | `engine.rs` |
-| `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs`（构图） `program.rs`（解释） |
+| `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs`（构图） `program.rs` `steps.rs`（解释） |
 
 ### 核心类型和 trait
 
@@ -86,12 +86,24 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | `Code` | 装好的机器码和它们的出口 |
 | `Engine<I, P>` | 拿着栈、机器码、每个函数的图和计数；`I` 是解释器，`P` 是 `Policy` |
 
-### functable 用在哪（目标）
+### functable 用在哪
 
-- **解释器**：装入时把每条指令预解码成处理函数，用 `JumpTable` 建表，处理函数之间尾调用；不再每条指令走一次大 `match`。
-- **编译**：接口第一个参数都是 `&impl Executor`。多个函数各编各的，用 `Executor::scope` 并行；装入仍在一个线程上依次做。
+- **解释器**（`steps.rs`）：装入时按“操作 × 类型”从 `JumpTable` 选出每条指令的处理函数，处理函数之间尾调用（`become`，要 nightly）。
+- **编译**：`Engine::compile(&exec, &[(函数, 指令)])` 用 `Executor::scope` 让各函数同时生成机器码；构图和装入在调用者的线程上依次做。
 
-每一步都量过、确实更快才留。
+每一步都量过、确实更快才留。M 系列 Mac 上（`cargo bench`）：
+
+| 解释执行 | 大 `match` | 处理函数 |
+|---|---|---|
+| mandelbrot（浮点） | 91.1 ms | 20.3 ms |
+| primes（内存） | 2.29 ms | 0.64 ms |
+| table（循环） | 20.5 ms | 7.2 ms |
+| sum（对象字段） | 12.9 ms | 5.7 ms |
+| list（建对象） | 2.32 ms | 1.50 ms |
+| fib（调用） | 8.8 ms | 5.7 ms |
+
+编译夹具里的全部函数：1 个线程 23.7 ms，2 个 14.1，4 个 9.4，8 个 7.8。
+试过把比较和它后面的跳转合成一步：有的快一成，有的慢一成，没有留。
 
 ## 现状
 
@@ -106,6 +118,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 - [x] 执行栈（`Stack`）：帧、寄存器窗口、调用、尾调用、返回、逐帧退栈、给回收器看引用
 - [x] 抛出与接住（跨解释的帧、机器码和内联的帧）；按热度自己编译，循环中途也能换过去
 - [x] 自己的字节码（`.j8c`、`.j8s`），解释执行与机器码对照
+- [x] 解释器按 functable 的表尾调用；几个函数同时编译
 - [ ] 出口之间共用存值的代码
 - [ ] 机器码的失效、反复退出后重编、后台编译
 - [ ] j8 换用本引擎，删去 `j8ir`

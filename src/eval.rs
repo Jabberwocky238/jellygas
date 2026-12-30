@@ -1,9 +1,12 @@
 //! What each operation gives, as the interpreter has it: on words whose high bits are 0.
 
+#![expect(clippy::inline_always, reason = "the operation and the type are constants where a step calls these, and little is left")]
+
 use crate::bytecode::Trap;
 use crate::op::{Binary, Compare, Convert, Overflowing, Rep, Unary};
 
 /// The low bits of `x` that a value of `ty` has.
+#[inline(always)]
 pub(crate) fn low(ty: Rep, x: u64) -> u64 {
     match ty {
         Rep::Bool => x & 1,
@@ -12,27 +15,32 @@ pub(crate) fn low(ty: Rep, x: u64) -> u64 {
     }
 }
 
+#[inline(always)]
 #[expect(clippy::cast_possible_truncation, reason = "the low half is what is wanted")]
 fn signed(ty: Rep, x: u64) -> i64 {
     if ty == Rep::I32 { (x as u32).cast_signed().into() } else { x.cast_signed() }
 }
 
 /// Exact.
+#[inline(always)]
 #[expect(clippy::cast_possible_truncation, reason = "the low half is the value")]
 fn float(ty: Rep, x: u64) -> f64 {
     if ty == Rep::F32 { f32::from_bits(x as u32).into() } else { f64::from_bits(x) }
 }
 
 /// `f64` has more than twice the digits of `f32`: one operation in it, rounded, is the operation in `f32`.
+#[inline(always)]
 #[expect(clippy::cast_possible_truncation, reason = "it is rounded")]
 fn rounded(ty: Rep, x: f64) -> u64 {
     if ty == Rep::F32 { (x as f32).to_bits().into() } else { x.to_bits() }
 }
 
+#[inline(always)]
 fn width(ty: Rep) -> u32 {
     if ty == Rep::I32 { 32 } else { 64 }
 }
 
+#[inline(always)]
 pub(crate) fn binary(op: Binary, ty: Rep, a: u64, b: u64) -> Result<u64, Trap> {
     if ty.is_float() {
         let (x, y) = (float(ty, a), float(ty, b));
@@ -98,6 +106,7 @@ pub(crate) fn binary(op: Binary, ty: Rep, a: u64, b: u64) -> Result<u64, Trap> {
 }
 
 /// `None` when the result does not fit.
+#[inline(always)]
 pub(crate) fn overflowing(op: Overflowing, ty: Rep, a: u64, b: u64) -> Option<u64> {
     let (x, y) = (signed(ty, a), signed(ty, b));
     let r = match op {
@@ -108,6 +117,7 @@ pub(crate) fn overflowing(op: Overflowing, ty: Rep, a: u64, b: u64) -> Option<u6
     (ty == Rep::I64 || i32::try_from(r).is_ok()).then(|| low(ty, r.cast_unsigned()))
 }
 
+#[inline(always)]
 pub(crate) fn unary(op: Unary, ty: Rep, a: u64) -> u64 {
     if ty.is_float() {
         let sign = 1 << (if ty == Rep::F32 { 31 } else { 63 });
@@ -142,6 +152,7 @@ pub(crate) fn unary(op: Unary, ty: Rep, a: u64) -> u64 {
     low(ty, r)
 }
 
+#[inline(always)]
 #[expect(clippy::float_cmp, reason = "that is the operation")]
 pub(crate) fn compare(op: Compare, ty: Rep, a: u64, b: u64) -> bool {
     if ty.is_float() {
@@ -165,6 +176,7 @@ pub(crate) fn compare(op: Compare, ty: Rep, a: u64, b: u64) -> bool {
     }
 }
 
+#[inline(always)]
 #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "that is what is asked for: they saturate and round")]
 pub(crate) fn convert(op: Convert, from: Rep, to: Rep, a: u64) -> u64 {
     let (x, f) = (signed(from, a), float(from, a));
@@ -185,6 +197,7 @@ pub(crate) fn convert(op: Convert, from: Rep, to: Rep, a: u64) -> u64 {
 }
 
 /// The value of `ty` that these bytes, as many as were read and the high ones 0, are in memory.
+#[inline(always)]
 pub(crate) fn loaded(ty: Rep, bytes: u8, sign: bool, x: u64) -> u64 {
     let unused = 64 - 8 * u32::from(bytes);
     low(ty, if sign && ty.is_integer() { (x.cast_signed() << unused >> unused).cast_unsigned() } else { x })

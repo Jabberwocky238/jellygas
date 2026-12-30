@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use crate::bytecode::{Insn, Module, Trap};
+use crate::bytecode::{Insn, Module, R, Trap};
 use crate::check::Unsound;
 use crate::engine::{Caught, Event, Interpreter, Link, Running};
 use crate::expand::Cursor;
@@ -10,6 +10,7 @@ use crate::heap::Heap;
 use crate::op::{Access, Compare, Op, Rep, V};
 use crate::plain::{Is, Plain, PlainFunction};
 use crate::stack::{Kind, Layout};
+use crate::steps::Step;
 use crate::{eval, text};
 
 /// A sound module with its memory.
@@ -21,6 +22,8 @@ pub struct Program {
     memory: Box<[Cell<u8>]>,
     /// Machine code knows its address.
     heap: Box<Heap>,
+    /// Of each function.
+    steps: Vec<Box<[Step]>>,
 }
 
 /// Of so many registers, without a reference.
@@ -44,7 +47,7 @@ impl Layout for Numbers {
 impl Program {
     pub fn new(module: Module) -> Result<Self, Unsound> {
         module.check()?;
-        Ok(Self { memory: vec![Cell::new(0); module.memory as usize].into(), heap: Box::default(), module })
+        Ok(Self { memory: vec![Cell::new(0); module.memory as usize].into(), heap: Box::default(), steps: module.functions.iter().map(Step::all).collect(), module })
     }
 
     pub fn module(&self) -> &Module {
@@ -60,84 +63,29 @@ impl Program {
         self.heap.count()
     }
 
-    fn bytes(&self, address: u64, offset: u32, bytes: u8) -> Result<&[Cell<u8>], Trap> {
-        let at = address.checked_add(offset.into()).and_then(|x| usize::try_from(x).ok()).ok_or(Trap::OutOfBounds)?;
+    #[inline]
+    pub(crate) fn bytes(&self, address: u64, offset: u64, bytes: u8) -> Result<&[Cell<u8>], Trap> {
+        let at = address.checked_add(offset).and_then(|x| usize::try_from(x).ok()).ok_or(Trap::OutOfBounds)?;
         self.memory.get(at..).and_then(|m| m.get(..bytes.into())).ok_or(Trap::OutOfBounds)
     }
 
-    fn frame(&self, frame: &mut Running<'_>) -> Result<Event<Trap>, Trap> {
-        let function = &self.module.functions[frame.func as usize];
-        let ty = |r: u16| function.registers[usize::from(r)];
-        loop {
-            let x = &mut *frame.registers;
-            let get = |r: u16| x[usize::from(r)];
-            let (d, value) = match function.code[frame.pc as usize] {
-                Insn::Const(d, bits) => (d, bits),
-                Insn::Move(d, a) => (d, get(a)),
-                Insn::Select(d, c, a, b) => (d, get(if get(c) != 0 { a } else { b })),
-                Insn::Binary(op, d, a, b) => (d, eval::binary(op, ty(d), get(a), get(b))?),
-                Insn::Try(op, d, a, b, t) => match eval::overflowing(op, ty(d), get(a), get(b)) {
-                    Some(r) => (d, r),
-                    None if Self::jump(frame, t) => continue,
-                    None => return Ok(Event::Back),
-                },
-                Insn::Unary(op, d, a) => (d, eval::unary(op, ty(d), get(a))),
-                Insn::Compare(op, d, a, b) => (d, eval::compare(op, ty(a), get(a), get(b)).into()),
-                Insn::Convert(op, d, a) => (d, eval::convert(op, ty(a), ty(d), get(a))),
-                Insn::Load(bytes, signed, d, a, offset) => {
-                    let word = self.bytes(get(a), offset, bytes)?.iter().rev().fold(0, |word, b| word << 8 | u64::from(b.get()));
-                    (d, eval::loaded(ty(d), bytes, signed, word))
-                }
-                Insn::Store(bytes, v, a, offset) => {
-                    self.bytes(get(a), offset, bytes)?.iter().zip(get(v).to_le_bytes()).for_each(|(b, x)| b.set(x));
-                    frame.pc += 1;
-                    continue;
-                }
-                Insn::Jump(t) => {
-                    if Self::jump(frame, t) {
-                        continue;
-                    }
-                    return Ok(Event::Back);
-                }
-                Insn::If(want, c, t) => {
-                    let to = if (get(c) != 0) == want { t } else { frame.pc + 1 };
-                    if Self::jump(frame, to) {
-                        continue;
-                    }
-                    return Ok(Event::Back);
-                }
-                Insn::Guard(c, t) => {
-                    let to = if get(c) == 0 { t } else { frame.pc + 1 };
-                    if Self::jump(frame, to) {
-                        continue;
-                    }
-                    return Ok(Event::Back);
-                }
-                Insn::Call(d, g, ref args) => {
-                    frame.args.extend(args.iter().map(|&a| get(a)));
-                    return Ok(Event::Call(g, d.into()));
-                }
-                Insn::Return(a) => return Ok(Event::Return(a.into())),
-                Insn::Trap => return Err(Trap::Unreachable),
-                Insn::New(d, k) => (d, self.heap.make(k, self.module.records[k as usize].fields.len())),
-                Insn::Get(d, o, k, i) => (d, self.heap.field(get(o), k, i).ok_or(Trap::BadReference)?.get()),
-                Insn::Set(v, o, k, i) => {
-                    self.heap.field(get(o), k, i).ok_or(Trap::BadReference)?.set(get(v));
-                    frame.pc += 1;
-                    continue;
-                }
-                Insn::Throw(a) => return Err(Trap::Thrown(get(a).cast_signed())),
-            };
-            x[usize::from(d)] = value;
-            frame.pc += 1;
-        }
+    pub(crate) fn steps(&self, f: u32) -> &[Step] {
+        &self.steps[f as usize]
     }
 
-    /// Whether to go on there.
-    fn jump(frame: &mut Running<'_>, to: u32) -> bool {
-        let back = to <= frame.pc;
-        frame.pc = to;
-        !back || frame.back()
+    /// What the call at `pc` of `f` calls, and with which registers.
+    pub(crate) fn callee(&self, f: u32, pc: usize) -> (u32, &[R]) {
+        let Insn::Call(_, g, args) = &self.module.functions[f as usize].code[pc] else { unreachable!("a call") };
+        (*g, args)
+    }
+
+    pub(crate) fn heap(&self) -> &Heap {
+        &self.heap
+    }
+
+    /// A new object of the record.
+    pub(crate) fn object(&self, record: u32) -> u64 {
+        self.heap.make(record, self.module.records[record as usize].fields.len())
     }
 }
 
@@ -194,7 +142,7 @@ impl Interpreter for Program {
     }
 
     fn run(&self, frame: &mut Running<'_>) -> Event<Trap> {
-        self.frame(frame).unwrap_or_else(Event::Trap)
+        Step::run(self, frame)
     }
 
     fn catch(&self, f: u32, pc: u32, trap: &Trap) -> Option<Caught> {

@@ -6,6 +6,9 @@
 //! The way of a function: the embedder builds a [`Graph`] from its bytecode, [`Graph::optimize`]s it, [`Graph::expand`]s its own nodes into those of the
 //! engine, and has a [`Backend`] [`compile`](Backend::compile) it. [`Code`] holds what runs, and knows its exits.
 
+#![feature(explicit_tail_calls)]
+#![expect(incomplete_features, reason = "tail calls, which the interpreter goes from step to step by")]
+
 mod binary;
 mod build;
 mod bytecode;
@@ -27,6 +30,7 @@ mod plain;
 mod program;
 mod source;
 mod stack;
+mod steps;
 mod text;
 mod unit;
 mod verify;

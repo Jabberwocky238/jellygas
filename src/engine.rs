@@ -4,6 +4,8 @@ use core::cell::{Cell, RefCell, UnsafeCell};
 use core::mem::offset_of;
 use std::collections::{BTreeMap, BTreeSet};
 
+use functable::{Executor, SingleThreadExecutor};
+
 use crate::build::Here;
 use crate::code::Code;
 use crate::expand::Cursor;
@@ -296,23 +298,50 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
         self.units.borrow().iter().map(|u| u.loops.len() + usize::from(u.entry.is_some())).sum()
     }
 
-    /// Has the function `f` run as machine code: from its start with `pc` 0, else from where a jump back goes to that instruction. An error says what there
-    /// is no code for; it is interpreted then.
-    pub fn compile(&self, f: u32, pc: u32) -> Result<(), String> {
-        let done = self.machine_code(f, pc);
-        let unit = &mut self.units.borrow_mut()[f as usize];
-        match done {
-            Ok(entry) if pc == 0 => unit.entry = Some(entry),
-            Ok(entry) => _ = unit.loops.insert(pc, entry),
-            Err(e) => {
-                unit.refused.insert(pc);
-                return Err(e);
+    /// Has functions run as machine code: each from its start where its `pc` is 0, else from where a jump back goes to that instruction. An error says what
+    /// there is no code for; it is interpreted then. Several are compiled at the same time.
+    pub fn compile(&self, exec: &impl Executor, what: &[(u32, u32)]) -> Vec<Result<(), String>> {
+        let mut first = self.code.borrow().next_exit();
+        let mut jobs: Vec<_> = what
+            .iter()
+            .map(|&(f, pc)| {
+                let g = self.graph(f, pc)?;
+                let host = Host { resume: resume::<I, P> as *const () as usize, poll: poll as *const () as usize, first };
+                // An instruction leaves at one place
+                first += g.insts.len() as u64;
+                Ok::<_, String>((g, host, Err(String::new())))
+            })
+            .collect();
+        let backend = self.backend;
+        exec.scope(|s| {
+            for (job, (f, pc)) in jobs.iter_mut().zip(what) {
+                if let Ok((g, host, code)) = job {
+                    s.execute(move || *code = backend.compile(g, &format!("f{f}@{pc}"), 1, host), None);
+                }
             }
-        }
-        Ok(())
+        });
+        let done = |(job, &(f, pc)): (Result<_, String>, &(u32, u32))| {
+            let entry = job.and_then(|(g, host, code): (_, Host, Result<_, String>)| {
+                let entry = self.code.borrow_mut().install(code?)?;
+                self.graphs.borrow_mut().insert(host.first, g);
+                // SAFETY: that is how it was compiled
+                Ok(unsafe { core::mem::transmute::<*const u8, Entry>(entry) })
+            });
+            let unit = &mut self.units.borrow_mut()[f as usize];
+            match entry {
+                Ok(entry) if pc == 0 => unit.entry = Some(entry),
+                Ok(entry) => _ = unit.loops.insert(pc, entry),
+                Err(e) => {
+                    unit.refused.insert(pc);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        };
+        jobs.into_iter().zip(what).map(done).collect()
     }
 
-    fn machine_code(&self, f: u32, pc: u32) -> Result<Entry, String> {
+    fn graph(&self, f: u32, pc: u32) -> Result<Graph<I::Language>, String> {
         let source = self.interpreter.source(f, Link { call: call::<I, P> as *const () as usize });
         if pc as usize >= source.instructions() {
             return Err(format!("there is no instruction {pc}"));
@@ -321,12 +350,7 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
         g.verify().map_err(|e| format!("not a graph: {e:?}\n{}", g.dump()))?;
         g.optimize();
         g.expand(|n, cursor| self.interpreter.expand(n, cursor));
-        let mut code = self.code.borrow_mut();
-        let host = Host { resume: resume::<I, P> as *const () as usize, poll: poll as *const () as usize, first: code.next_exit() };
-        let entry = code.install(self.backend.compile(&g, &format!("f{f}@{pc}"), 1, &host)?)?;
-        self.graphs.borrow_mut().insert(host.first, g);
-        // SAFETY: that is how it was compiled
-        Ok(unsafe { core::mem::transmute::<*const u8, Entry>(entry) })
+        Ok(g)
     }
 
     /// Runs the function `f`. Entering a function, jumping to the same or an earlier instruction, and catching take 1 of the fuel; the run ends when none is
@@ -380,7 +404,7 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
             unit.heat = unit.heat.saturating_add(u32::from(pc == 0));
             !unit.refused.contains(&pc) && self.policy.heat().is_some_and(|n| unit.heat >= n)
         };
-        if time && self.compile(f, pc).is_ok() { known(&self.units.borrow()[f as usize]) } else { None }
+        if time && self.compile(&SingleThreadExecutor, &[(f, pc)])[0].is_ok() { known(&self.units.borrow()[f as usize]) } else { None }
     }
 
     /// Calls a function from outside or from machine code.

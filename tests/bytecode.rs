@@ -2,9 +2,11 @@
 //!
 //! `J8C_BLESS=1 cargo test --test bytecode` writes those again.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use functable::{Executor, MultiThreadExecutor, SingleThreadExecutor};
 use jellygas::{After, Backend, BadFile, Binary, Compare, Convert, Engine, Function, Handler, Insn, Isa, Module, Overflowing, Policy, Program, R, Record, Rep, Trap, Unary, same};
 
 /// `;! function(arguments) fuel n = result exits n made n`: how often its machine code goes back, and the objects made then
@@ -97,9 +99,10 @@ type Machine<'b> = Engine<'b, Program, Tier>;
 
 const EVERY: [By; 5] = [By::Interpreter, By::MachineCode, By::Loops, By::Both, By::Hot];
 
-fn machine<'b>(module: &Module, by: By, backend: &'b Backend, name: &str) -> Machine<'b> {
+fn machine<'b>(exec: &impl Executor, module: &Module, by: By, backend: &'b Backend, name: &str) -> Machine<'b> {
     let tier = Tier((by == By::Hot).then_some(5));
     let m = Engine::new(Program::new(module.clone()).expect("a sound module"), backend, tier).expect("an engine");
+    let mut what = Vec::new();
     for (f, function) in (0..).zip(&module.functions) {
         let heads: Vec<u32> = match by {
             By::Interpreter | By::Hot => Vec::new(),
@@ -107,22 +110,25 @@ fn machine<'b>(module: &Module, by: By, backend: &'b Backend, name: &str) -> Mac
             By::MachineCode | By::Both => vec![0],
             By::Loops => (0..).zip(&function.code).filter_map(|(pc, i)| i.target().filter(|&t| t <= pc && t != 0)).collect(),
         };
-        for pc in heads {
-            m.compile(f, pc).unwrap_or_else(|e| panic!("{name}: {} at {pc}: {e}", function.name));
-        }
+        what.extend(heads.into_iter().map(|pc| (f, pc)));
+    }
+    for (done, (f, pc)) in m.compile(exec, &what).into_iter().zip(what) {
+        done.unwrap_or_else(|e| panic!("{name}: {} at {pc}: {e}", module.functions[f as usize].name));
     }
     m
 }
 
 #[test]
 fn what_a_fixture_says_is_what_it_gives_interpreted_and_compiled() {
+    // The functions of a module are compiled at the same time
+    let exec = MultiThreadExecutor::from(NonZeroUsize::new(4).expect("some"));
     let backend = Isa::default().backend();
     for Fixture { path, module, says } in fixtures() {
         let name = path.display().to_string();
         for says in says {
             let mut before: Option<(i64, Vec<u8>)> = None;
             for by in EVERY {
-                let mut m = machine(&module, by, &backend, &name);
+                let mut m = machine(&exec, &module, by, &backend, &name);
                 let got = m.run(says.f, &says.args, says.fuel);
                 let ty = module.functions[says.f as usize].result;
                 let right = match (&got, &says.gives) {
@@ -152,7 +158,7 @@ fn a_machine_runs_again_after_a_trap() {
     let module = Module::parse("fn f(r0: i32) -> i32 {\n  reg r1: i32\n  const r1, 6\n  div r1, r1, r0\n  ret r1\n}\n").expect("a module");
     let backend = Isa::default().backend();
     for by in [By::Interpreter, By::MachineCode] {
-        let mut m = machine(&module, by, &backend, "f");
+        let mut m = machine(&SingleThreadExecutor, &module, by, &backend, "f");
         assert_eq!([0, 3, 0, 2].map(|x| m.run(0, &[x], 100)), [Err(Trap::DivideByZero), Ok(2), Err(Trap::DivideByZero), Ok(3)]);
     }
 }
@@ -453,7 +459,7 @@ impl Seen {
         assert_eq!(Module::parse(&text).as_ref(), Ok(&module), "{text}");
         assert_eq!(Module::decode(&module.encode().expect("a sound module")).as_ref(), Ok(&module), "{text}");
         let name = format!("program {n}\n{text}");
-        let mut machines: Vec<(By, Machine<'_>)> = EVERY.map(|by| (by, machine(&module, by, backend, &name))).into();
+        let mut machines: Vec<(By, Machine<'_>)> = EVERY.map(|by| (by, machine(&SingleThreadExecutor, &module, by, backend, &name))).into();
         for _ in 0..4 {
             let args: Vec<u64> = TYPES.iter().map(|&t| constant(&mut r, t)).collect();
             let mut want = None;
@@ -484,7 +490,10 @@ fn what_is_hot_is_compiled_while_it_runs_and_nothing_else() {
     let mut m = Engine::new(Program::new(module.clone()).expect("sound"), &backend, After(100)).expect("an engine");
     assert_eq!((m.run(fib, &[5], i64::MAX), m.compiled()), (Ok(5), 0));
     assert_eq!((m.run(fib, &[20], i64::MAX), m.compiled()), (Ok(6765), 1));
-    let mut m = machine(&module, By::Interpreter, &backend, "calls");
+    let mut m = machine(&SingleThreadExecutor, &module, By::Interpreter, &backend, "calls");
     assert_eq!((m.run(fib, &[20], i64::MAX), m.compiled()), (Ok(6765), 0));
-    assert!(m.compile(fib, 1000).is_err());
+    // One there is no code for does not keep the others from having some
+    let done = m.compile(&SingleThreadExecutor, &[(fib, 0), (fib, 1000), (fib + 1, 0)]);
+    assert_eq!(done.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true]);
+    assert_eq!((m.compiled(), m.run(fib, &[20], i64::MAX)), (2, Ok(6765)));
 }

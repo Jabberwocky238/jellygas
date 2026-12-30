@@ -8,11 +8,11 @@ use crate::op::{self, B, Fs, Node, Op, Rep, V};
 /// What the engine leaves to the language it compiles.
 pub trait Language {
     /// Operations of its own.
-    type Node: Node + Clone + Debug;
+    type Node: Node + Clone + Debug + Send + Sync;
     /// Names a function of the interpreter.
-    type Func: Clone + Debug + PartialEq;
+    type Func: Clone + Debug + PartialEq + Send + Sync;
     /// What an object is besides its fields.
-    type Object: Clone + Debug + PartialEq;
+    type Object: Clone + Debug + PartialEq + Send + Sync;
 }
 
 #[derive(Clone, Debug)]

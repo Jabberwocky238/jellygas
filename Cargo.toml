@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 mliruno = { version = "=0.4.0-stage.1", default-features = false }
-functable = { version = "=0.4.0", default-features = false }
+functable = { version = "=0.4.0", default-features = false, features = ["std"] }
 
 # Code is generated for the architecture this is built for
 [target.'cfg(target_arch = "x86_64")'.dependencies]
@@ -17,6 +17,10 @@ mliruno = { version = "=0.4.0-stage.1", default-features = false, features = ["d
 mliruno = { version = "=0.4.0-stage.1", default-features = false, features = ["dialect-aarch64"] }
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 mliruno = { version = "=0.4.0-stage.1", default-features = false, features = ["dialect-riscv"] }
+
+[[bench]]
+name = "speed"
+harness = false
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
