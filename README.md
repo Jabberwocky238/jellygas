@@ -169,6 +169,7 @@ fib:
 ```
 
 - **Instructions are declared with mliruno's `#[mlir::op]`** (`src/instructions.rs`). Both the text and the 64-bit words come from that; nothing else encodes, decodes, assembles or disassembles.
+  [`bytecode.yaml`](bytecode.yaml) explains each one (in Chinese).
 - **Functions are not declared.** A label that does not start with `.` is an entry; `.x` is a label inside one, and jumps stay inside. The registers an entry reads before it writes them are its
   parameters, and its `ret`s say what it returns.
 - **Registers have no type**; instructions do. An operand is the low bits of a register, and a result has zeros above it. `rN` is a number and `oN` a reference. Within an entry a number stands for

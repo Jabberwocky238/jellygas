@@ -3,6 +3,7 @@
 //! `J8C_BLESS=1 cargo test --test bytecode` writes those again.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -754,4 +755,88 @@ fn a_loop_goes_over_to_machine_code_other_threads_made() {
         }
         panic!("nobody compiled it");
     });
+}
+
+// ---- bytecode.yaml ----
+
+/// What `bytecode.yaml` says of an instruction: the lines after its name, by key, and the words each type goes with where there are some.
+#[derive(Default)]
+struct Explained {
+    says: BTreeMap<String, String>,
+    types: BTreeMap<String, Vec<String>>,
+}
+
+fn explained() -> Vec<Explained> {
+    let text = include_str!("../bytecode.yaml");
+    let list = |s: &str| s.trim_matches(['[', ']']).split(", ").map(String::from).collect::<Vec<_>>();
+    let mut all: Vec<Explained> = Vec::new();
+    for line in text.split_once("\ninstructions:\n").expect("the instructions").1.lines() {
+        let Some((key, value)) = line.split_once(": ") else { continue };
+        let (key, value) = (key.trim_start(), value.trim_matches('"'));
+        if key == "- name" {
+            all.push(Explained::default());
+        }
+        let i = all.last_mut().expect("a name comes first");
+        match key {
+            "types" => i.types = list(value).into_iter().map(|t| (t, Vec::new())).collect(),
+            "i32" | "i64" | "f32" | "f64" => drop(i.types.insert(key.into(), list(value))),
+            _ => drop(i.says.insert(key.trim_start_matches("- ").into(), value.into())),
+        }
+    }
+    all
+}
+
+/// Whether a module can have the instruction, where what it names is of the type.
+fn is_taken(instruction: &str, ty: &str) -> bool {
+    let text = format!("memory 64\nrecord point {ty}, ref\nglobal count {ty}\nf:\n  {instruction}\n.out:\n  trap\ncallee:\n  li {ty} r0, 0\n  ret {ty} r0\nmaker:\n  null o0\n  reto o0");
+    Module::parse(&text).is_ok()
+}
+
+#[test]
+fn every_instruction_is_explained_as_it_is_declared() {
+    let source = include_str!("../src/instructions.rs");
+    let written = |key: &str| source.lines().filter_map(|l| l.trim().strip_prefix(key)?.split('"').nth(1).map(String::from)).collect::<Vec<_>>();
+    let (forms, words) = (written("asmfmt = "), written("mcfmt = "));
+    let all = explained();
+    assert_eq!((forms.len(), words.len()), (all.len(), all.len()));
+    for ((i, form), word) in all.iter().zip(forms).zip(words) {
+        assert_eq!(i.says["form"], form.replace(['`', '$'], "").replace(" ,", ","));
+        assert_eq!(i.says["form"].split(' ').next(), Some(&i.says["name"][..]));
+        let parts: Vec<&str> = word.split(" @").next().expect("the bits").split(' ').collect();
+        let [places @ .., sub, _, number] = &parts[..] else { panic!("{word}") };
+        assert_eq!(i.says["number"].parse(), Ok(u64::from_str_radix(number, 2).expect("a number")), "{form}");
+        let field = |s: &str| s.contains([':', '[']).then(|| s.replace("{d,old}", "d").split([':', '[']).next().unwrap_or("").to_string());
+        assert_eq!(i.says.get("sub").cloned(), field(sub), "{form}");
+        let names = if places.len() == 2 { &["first", "second_third"][..] } else { &["first", "second", "third"] };
+        let want: Vec<String> = names.iter().zip(places.iter().rev()).filter_map(|(at, p)| Some(format!("{at}: {}", field(p)?))).collect();
+        assert_eq!(i.says.get("places").map_or("", |s| s.trim_matches(['{', '}'])), want.join(", "), "{form}");
+    }
+}
+
+#[test]
+fn an_instruction_takes_the_types_it_is_explained_with_and_no_others() {
+    const OTHERS: [&str; 21] = ["eq", "ne", "lt", "ltu", "le", "leu", "s8", "u8", "s16", "u16", "s32", "u32", "u64", "ceil", "floor", "trunc", "near", "i32", "i64", "f32", "f64"];
+    for i in explained() {
+        let (form, example): (Vec<_>, Vec<_>) = (i.says["form"].split(' ').collect(), i.says["example"].split(' ').collect());
+        assert_eq!(form.len(), example.len(), "{example:?}");
+        assert!(is_taken(&i.says["example"], if example.contains(&"f64") && !example.contains(&"i64") { "f64" } else { "i64" }), "{example:?}");
+        let Some(at) = form.iter().position(|w| *w == "ty") else {
+            assert!(i.types.is_empty(), "{example:?} has no type");
+            continue;
+        };
+        let other = form.iter().position(|w| ["cond", "width", "mode", "from"].contains(w));
+        for ty in ["i32", "i64", "f32", "f64"] {
+            let mut words = example.clone();
+            words[at] = ty;
+            let said = i.types.get(ty);
+            let Some(other) = other else {
+                assert_eq!(is_taken(&words.join(" "), ty), said.is_some(), "{words:?}");
+                continue;
+            };
+            for w in OTHERS {
+                words[other] = w;
+                assert_eq!(is_taken(&words.join(" "), ty), said.is_some_and(|s| s.iter().any(|x| x == w)), "{words:?}");
+            }
+        }
+    }
 }

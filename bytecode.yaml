@@ -1,0 +1,615 @@
+# jellygas 自己的字节码：每条指令怎么写、怎么编码、做什么。
+# 指令的声明在 src/instructions.rs，tests/bytecode.rs 查这里的写法、编号、位置、类型和例子与代码一致。
+
+word:
+  bits: 64
+  # 哪几位是什么；.j8c 里低字节在前
+  number: 0-7        # 指令编号，从 1 开始，不会改
+  type: 8-11         # 没有类型的指令是 0
+  sub: 12-15         # 条件、宽度、取整方式或来源类型，没有时是 0
+  first: 16-31
+  second: 32-47
+  third: 48-63       # 没用到的位置都是 0
+
+registers:
+  r: 数。寄存器本身没有类型，操作数取它的低位，结果写满它，高位补 0
+  o: 引用
+  rule: r3 和 o3 是同一个位置，一个入口里只能用作其中一种，所以引用不会被当成数，也伪造不出来
+
+# 下面几张表里的数就是编码
+types: {i32: 0, i64: 1, f32: 2, f64: 3}
+conds:
+  eq: 0              # 等于
+  ne: 1              # 不等于
+  lt: 2              # 小于；整数按有符号
+  ltu: 3             # 无符号小于，只用于整数
+  le: 4              # 小于等于；整数按有符号
+  leu: 5             # 无符号小于等于，只用于整数
+  # 要大于就交换两个操作数。NaN 与什么都不等，也不小于、不大于什么
+widths: {s8: 0, u8: 1, s16: 2, u16: 3, s32: 4, u32: 5, u64: 6}
+modes:
+  ceil: 0            # 向上
+  floor: 1           # 向下
+  trunc: 2           # 向 0
+  near: 3            # 到最近，正中间时到偶数
+
+names:
+  value: 常量。整数写成 -5 或 0xff，浮点写成 0.1、inf、nan
+  dest: 本入口里以 . 开头的标签。编码里是相对这条指令的条数，-32768 到 32767
+  entry: 不以 . 开头的标签。编码里是第几个入口
+  base: 寄存器编号，写成数字
+  record: 记录名。编码里是第几个记录
+  field: 记录名.第几个字段。编码里是它在所有记录的字段里排第几
+  global: 全局变量名。编码里是第几个全局变量
+
+directives:
+  - form: "memory n"
+    does: 有 n 个字节的内存，开始时是 0
+  - form: "record name ty, ty"
+    does: 一种对象，列出每个字段的类型；字段是引用时写 ref
+  - form: "global name ty"
+    does: 全局变量，开始时是 0；不能是引用
+  - form: "name:"
+    does: 入口，可以被调用。没写过就先读的寄存器是参数，返回类型看 ret
+  - form: ".name:"
+    does: 入口内部的标签，别的入口看不到
+  - form: "catch .from, .to, .target, r"
+    does: .from 到 .to 之前的指令，以及它们调用的入口，抛出的 i64 放进 r，从 .target 接着跑。写在入口标签后面，有几个都盖住时用先写的
+  - form: "// text"
+    does: 注释
+
+fuel: 进入一个入口、跳到同一条或更早的指令、接住一次异常，各用 1。用完时以 out of fuel 结束，catch 接不住
+
+speculation: >-
+  add.try、sub.try、i32 的 mul.try 和 guard 认定很少跳走。解释执行时照常跳；机器码在那里退回解释器。
+  同一处退回的次数多了，机器码作废，重编时改成普通的跳转。结果和用掉的燃料总是一样。
+
+instructions:
+  # ---- 常量、复制、选择 ----
+
+  - name: li
+    number: 1
+    form: "li ty d, value"
+    places: {first: d, second_third: value}
+    types: [i32, i64, f32, f64]
+    does: d 得到一个常量。常量放在模块的常量池里，指令里只有它的编号，值相同的只存一份。
+    example: "li i64 r1, 42"
+
+  - name: "null"
+    number: 2
+    form: "null d"
+    places: {first: d}
+    does: d 得到空引用。
+    example: "null o1"
+
+  - name: mv
+    number: 3
+    form: "mv ty d, a"
+    places: {first: d, second: a}
+    types: [i32, i64, f32, f64]
+    does: 把 a 的低位复制到 d，高位补 0。
+    example: "mv i64 r1, r2"
+
+  - name: mvo
+    number: 4
+    form: "mvo d, a"
+    places: {first: d, second: a}
+    does: 复制引用。
+    example: "mvo o1, o2"
+
+  - name: sel
+    number: 5
+    form: "sel ty d, c, a"
+    places: {first: d, second: c, third: a}
+    types: [i32, i64, f32, f64]
+    does: c 的最低位是 1 时 d 变成 a，否则 d 保持原来的值。没有分支。
+    example: "sel i64 r1, r2, r3"
+
+  - name: selo
+    number: 6
+    form: "selo d, c, a"
+    places: {first: d, second: c, third: a}
+    does: 同 sel，用于引用。
+    example: "selo o1, r2, o3"
+
+  # ---- 算术与位运算 ----
+
+  - name: add
+    number: 7
+    form: "add ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64, f32, f64]
+    does: d = a + b。整数溢出时回绕。
+    example: "add i64 r1, r2, r3"
+
+  - name: sub
+    number: 8
+    form: "sub ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64, f32, f64]
+    does: d = a - b。整数溢出时回绕。
+    example: "sub i64 r1, r2, r3"
+
+  - name: mul
+    number: 9
+    form: "mul ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64, f32, f64]
+    does: d = a * b。整数溢出时回绕。
+    example: "mul i64 r1, r2, r3"
+
+  - name: div
+    number: 10
+    form: "div ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64, f32, f64]
+    does: d = a / b。整数按有符号算，向 0 取整；浮点按 IEEE 754，不会陷阱。
+    traps:
+      - 整数除以 0 时 divide by zero
+      - 整数的商放不下时 overflow，即最小值除以 -1
+    example: "div i64 r1, r2, r3"
+
+  - name: divu
+    number: 11
+    form: "divu ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: 无符号整数的商。
+    traps:
+      - 除以 0 时 divide by zero
+    example: "divu i64 r1, r2, r3"
+
+  - name: rem
+    number: 12
+    form: "rem ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: 有符号整数的余数，符号与 a 相同。除以 -1 总是 0，不会溢出。
+    traps:
+      - 除以 0 时 divide by zero
+    example: "rem i64 r1, r2, r3"
+
+  - name: remu
+    number: 13
+    form: "remu ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: 无符号整数的余数。
+    traps:
+      - 除以 0 时 divide by zero
+    example: "remu i64 r1, r2, r3"
+
+  - name: and
+    number: 14
+    form: "and ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: 按位与。
+    example: "and i64 r1, r2, r3"
+
+  - name: or
+    number: 15
+    form: "or ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: 按位或。
+    example: "or i64 r1, r2, r3"
+
+  - name: xor
+    number: 16
+    form: "xor ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: 按位异或。
+    example: "xor i64 r1, r2, r3"
+
+  - name: shl
+    number: 17
+    form: "shl ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: a 左移 b 位。位数对类型宽度取模。
+    example: "shl i64 r1, r2, r3"
+
+  - name: shr
+    number: 18
+    form: "shr ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: a 算术右移 b 位，高位补符号位。位数对类型宽度取模。
+    example: "shr i64 r1, r2, r3"
+
+  - name: shru
+    number: 19
+    form: "shru ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: a 逻辑右移 b 位，高位补 0。位数对类型宽度取模。
+    example: "shru i64 r1, r2, r3"
+
+  - name: rotl
+    number: 20
+    form: "rotl ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: a 循环左移 b 位。位数对类型宽度取模。
+    example: "rotl i64 r1, r2, r3"
+
+  - name: rotr
+    number: 21
+    form: "rotr ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64]
+    does: a 循环右移 b 位。位数对类型宽度取模。
+    example: "rotr i64 r1, r2, r3"
+
+  - name: min
+    number: 22
+    form: "min ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64, f32, f64]
+    does: 较小的一个。整数按有符号比；浮点有一个是 NaN 就得 NaN，-0 小于 0。
+    example: "min i64 r1, r2, r3"
+
+  - name: max
+    number: 23
+    form: "max ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [i32, i64, f32, f64]
+    does: 较大的一个。整数按有符号比；浮点有一个是 NaN 就得 NaN，0 大于 -0。
+    example: "max i64 r1, r2, r3"
+
+  - name: copysign
+    number: 24
+    form: "copysign ty d, a, b"
+    places: {first: d, second: a, third: b}
+    types: [f32, f64]
+    does: a 的大小配上 b 的符号。
+    example: "copysign f64 r1, r2, r3"
+
+  - name: addi
+    number: 25
+    form: "addi ty d, a, imm"
+    places: {first: d, second: a, third: imm}
+    types: [i32, i64]
+    does: d = a + imm。imm 是 -32768 到 32767 的整数，直接写在指令里。整数溢出时回绕。
+    example: "addi i64 r1, r2, -1"
+
+  # ---- 会检查溢出的算术 ----
+
+  - name: add.try
+    number: 26
+    form: "add.try ty d, b, dest"
+    places: {first: d, second: b, third: dest}
+    types: [i32, i64]
+    does: d = d + b，按有符号算。放不下时 d 不变，跳到 dest。认定很少放不下，见 speculation。
+    example: "add.try i64 r1, r2, .out"
+
+  - name: sub.try
+    number: 27
+    form: "sub.try ty d, b, dest"
+    places: {first: d, second: b, third: dest}
+    types: [i32, i64]
+    does: d = d - b，其余同 add.try。
+    example: "sub.try i64 r1, r2, .out"
+
+  - name: mul.try
+    number: 28
+    form: "mul.try ty d, b, dest"
+    places: {first: d, second: b, third: dest}
+    types: [i32, i64]
+    does: d = d * b，其余同 add.try。i64 的不做推测，机器码里总有去 dest 的路。
+    example: "mul.try i64 r1, r2, .out"
+
+  # ---- 一元运算 ----
+
+  - name: neg
+    number: 29
+    form: "neg ty d, a"
+    places: {first: d, second: a}
+    types: [i32, i64, f32, f64]
+    does: d = -a。整数最小值得到它自己；浮点只翻转符号位，NaN 也一样。
+    example: "neg i64 r1, r2"
+
+  - name: abs
+    number: 30
+    form: "abs ty d, a"
+    places: {first: d, second: a}
+    types: [i32, i64, f32, f64]
+    does: 绝对值。整数最小值得到它自己；浮点只清掉符号位，NaN 也一样。
+    example: "abs i64 r1, r2"
+
+  - name: sqrt
+    number: 31
+    form: "sqrt ty d, a"
+    places: {first: d, second: a}
+    types: [f32, f64]
+    does: 平方根，负数得 NaN。
+    example: "sqrt f64 r1, r2"
+
+  - name: round
+    number: 32
+    form: "round ty mode d, a"
+    places: {first: d, second: a}
+    sub: mode
+    types:
+      f32: [ceil, floor, trunc, near]
+      f64: [ceil, floor, trunc, near]
+    does: 取整，结果仍是浮点。取整方式见 modes。
+    example: "round f64 near r1, r2"
+
+  - name: clz
+    number: 33
+    form: "clz ty d, a"
+    places: {first: d, second: a}
+    types: [i32, i64]
+    does: 最高的 1 上面有几个 0；a 是 0 时得类型宽度。
+    example: "clz i64 r1, r2"
+
+  - name: ctz
+    number: 34
+    form: "ctz ty d, a"
+    places: {first: d, second: a}
+    types: [i32, i64]
+    does: 最低的 1 下面有几个 0；a 是 0 时得类型宽度。
+    example: "ctz i64 r1, r2"
+
+  - name: popcnt
+    number: 35
+    form: "popcnt ty d, a"
+    places: {first: d, second: a}
+    types: [i32, i64]
+    does: 有几个 1。
+    example: "popcnt i64 r1, r2"
+
+  - name: sext
+    number: 36
+    form: "sext ty width d, a"
+    places: {first: d, second: a}
+    sub: width
+    types:
+      i32: [s8, s16]
+      i64: [s8, s16, s32]
+    does: 取 a 的低 8、16 或 32 位，按符号位扩展到整个类型。
+    example: "sext i64 s8 r1, r2"
+
+  # ---- 类型转换 ----
+
+  - name: cvt
+    number: 37
+    form: "cvt ty from d, a"
+    places: {first: d, second: a}
+    sub: from
+    types:
+      i32: [f32, f64]
+      i64: [f32, f64]
+      f32: [i32, i64, f64]
+      f64: [i32, i64, f32]
+    does: 从 from 转成 ty，整数按有符号算。浮点转整数时去掉小数，超出范围取最近的边界，NaN 得 0；转成浮点时舍入到最近。
+    example: "cvt f64 i64 r1, r2"
+
+  - name: cvtu
+    number: 38
+    form: "cvtu ty from d, a"
+    places: {first: d, second: a}
+    sub: from
+    types:
+      i32: [f32, f64]
+      i64: [f32, f64]
+      f32: [i32, i64]
+      f64: [i32, i64]
+    does: 同 cvt，整数按无符号算。没有浮点之间的。
+    example: "cvtu f64 i64 r1, r2"
+
+  # ---- 比较 ----
+
+  - name: cmp
+    number: 39
+    form: "cmp cond ty d, a, b"
+    places: {first: d, second: a, third: b}
+    sub: cond
+    types:
+      i32: [eq, ne, lt, ltu, le, leu]
+      i64: [eq, ne, lt, ltu, le, leu]
+      f32: [eq, ne, lt, le]
+      f64: [eq, ne, lt, le]
+    does: cond 成立时 d 是 1，否则是 0。
+    example: "cmp lt i64 r1, r2, r3"
+
+  - name: same
+    number: 40
+    form: "same d, a, b"
+    places: {first: d, second: a, third: b}
+    does: 两个引用是同一个对象，或都是空引用时 d 是 1，否则是 0。
+    example: "same r1, o2, o3"
+
+  # ---- 跳转 ----
+
+  - name: j
+    number: 41
+    form: "j dest"
+    places: {third: dest}
+    does: 跳到 dest。
+    example: "j .out"
+
+  - name: br
+    number: 42
+    form: "br cond ty a, b, dest"
+    places: {first: a, second: b, third: dest}
+    sub: cond
+    types:
+      i32: [eq, ne, lt, ltu, le, leu]
+      i64: [eq, ne, lt, ltu, le, leu]
+      f32: [eq, ne, lt, le]
+      f64: [eq, ne, lt, le]
+    does: cond 对 a 和 b 成立时跳到 dest，否则接着往下。
+    example: "br lt i64 r1, r2, .out"
+
+  - name: brt
+    number: 43
+    form: "brt c, dest"
+    places: {first: c, third: dest}
+    does: c 的最低位是 1 时跳到 dest。
+    example: "brt r1, .out"
+
+  - name: brf
+    number: 44
+    form: "brf c, dest"
+    places: {first: c, third: dest}
+    does: c 的最低位是 0 时跳到 dest。
+    example: "brf r1, .out"
+
+  - name: guard
+    number: 45
+    form: "guard c, dest"
+    places: {first: c, third: dest}
+    does: c 的最低位是 0 时跳到 dest，认定这很少发生，见 speculation。解释执行时与 brf 一样。
+    example: "guard r1, .out"
+
+  # ---- 调用、返回、异常 ----
+
+  - name: call
+    number: 46
+    form: "call ty d, entry, base"
+    places: {first: d, second: base, third: entry}
+    types: [i32, i64, f32, f64]
+    does: 调用入口 entry，结果写进 d。被调者的 r0 就是调用者的第 base 个寄存器，后面的依次对应，参数要事先放在那里；引用参数也按同样的编号放。base 写成数字，不带 r。ty 必须是被调者返回的类型。
+    traps:
+      - 同时运行的函数超过 1000 层时 stack overflow
+    example: "call i64 r1, callee, 2"
+
+  - name: callo
+    number: 47
+    form: "callo d, entry, base"
+    places: {first: d, second: base, third: entry}
+    does: 同 call，被调者返回引用。
+    traps:
+      - 同时运行的函数超过 1000 层时 stack overflow
+    example: "callo o1, maker, 2"
+
+  - name: ret
+    number: 48
+    form: "ret ty a"
+    places: {first: a}
+    types: [i32, i64, f32, f64]
+    does: 返回 a。一个入口里所有的返回类型必须相同。
+    example: "ret i64 r1"
+
+  - name: reto
+    number: 49
+    form: "reto a"
+    places: {first: a}
+    does: 返回引用 a。
+    example: "reto o1"
+
+  - name: throw
+    number: 50
+    form: "throw a"
+    places: {first: a}
+    does: 抛出 a，当作 i64。由最内层盖住它的 catch 接住，没有人接就以 thrown 结束。
+    example: "throw r1"
+
+  - name: trap
+    number: 51
+    form: "trap"
+    does: 结束运行，catch 接不住。
+    traps:
+      - 总是 unreachable
+    example: "trap"
+
+  # ---- 内存 ----
+
+  - name: load
+    number: 52
+    form: "load ty width d, a, offset"
+    places: {first: d, second: a, third: offset}
+    sub: width
+    types:
+      i32: [s8, u8, s16, u16, s32, u32]
+      i64: [s8, u8, s16, u16, s32, u32, u64]
+      f32: [u32]
+      f64: [u64]
+    does: 从内存的 a + offset 读 width 这么宽，低字节在前。s 开头的按符号扩展，u 开头的高位补 0。a 是无符号 i32，offset 是 0 到 65535，相加不回绕，不要求对齐。
+    traps:
+      - 有一个字节在内存外面时 out of bounds
+    example: "load i64 s16 r1, r2, 8"
+
+  - name: store
+    number: 53
+    form: "store ty width x, a, offset"
+    places: {first: x, second: a, third: offset}
+    sub: width
+    types:
+      i32: [u8, u16, u32]
+      i64: [u8, u16, u32, u64]
+      f32: [u32]
+      f64: [u64]
+    does: 把 x 的低位写到内存的 a + offset。地址的算法同 load，width 只用 u 开头的。
+    traps:
+      - 有一个字节在内存外面时 out of bounds，一个字节都不写
+    example: "store i64 u16 r1, r2, 8"
+
+  # ---- 对象 ----
+
+  - name: new
+    number: 54
+    form: "new d, record"
+    places: {first: d, third: record}
+    does: 建一个 record 的对象，字段都是 0 或空引用。机器码能看出没人需要它时就不真的建。
+    example: "new o1, point"
+
+  - name: get
+    number: 55
+    form: "get ty d, o, field"
+    places: {first: d, second: o, third: field}
+    types: [i32, i64, f32, f64]
+    does: 读对象 o 的一个数字字段。字段写成“记录名.第几个”，从 0 数；ty 必须是声明的类型。
+    traps:
+      - o 是空引用，或不是这个 record 的对象时 bad reference
+    example: "get i64 r1, o2, point.0"
+
+  - name: geto
+    number: 56
+    form: "geto d, o, field"
+    places: {first: d, second: o, third: field}
+    does: 同 get，读引用字段。
+    traps:
+      - 同 get
+    example: "geto o1, o2, point.1"
+
+  - name: set
+    number: 57
+    form: "set ty x, o, field"
+    places: {first: x, second: o, third: field}
+    types: [i32, i64, f32, f64]
+    does: 把 x 写进对象 o 的一个数字字段。
+    traps:
+      - 同 get
+    example: "set i64 r1, o2, point.0"
+
+  - name: seto
+    number: 58
+    form: "seto x, o, field"
+    places: {first: x, second: o, third: field}
+    does: 同 set，写引用字段。
+    traps:
+      - 同 get
+    example: "seto o1, o2, point.1"
+
+  # ---- 全局变量 ----
+
+  - name: read
+    number: 59
+    form: "read ty d, global"
+    places: {first: d, third: global}
+    types: [i32, i64, f32, f64]
+    does: 读全局变量。ty 必须是声明的类型。机器码把很少改动的全局变量当常量。
+    example: "read i64 r1, count"
+
+  - name: write
+    number: 60
+    form: "write ty x, global"
+    places: {first: x, third: global}
+    types: [i32, i64, f32, f64]
+    does: 写全局变量。值真的变了时，把它当常量的机器码作废；改过 3 次以后就不再当常量。
+    example: "write i64 r1, count"
