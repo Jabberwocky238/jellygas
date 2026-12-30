@@ -160,3 +160,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## 许可证
+
+[AGPL-3.0-only](LICENSE)。

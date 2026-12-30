@@ -3,7 +3,10 @@ name = "jellygas"
 description = "A speculative JIT engine for managed languages: a graph with frame states, its optimizer, machine code through mliruno, and the way back to the interpreter"
 version = "0.1.0"
 edition = "2024"
-# No license and no remote yet
+license = "AGPL-3.0-only"
+repository = "https://github.com/Jabberwocky238/jellygas"
+readme = "README.md"
+# Not on crates.io yet
 publish = false
 
 [dependencies]
