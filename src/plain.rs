@@ -1,10 +1,12 @@
 //! The engine's bytecode as a language of its builder. Everything in it is an operation of the engine, so it has no nodes.
 
 use crate::build::Here;
-use crate::bytecode::{Function, Insn, R};
+use crate::bytecode::{Function, R};
 use crate::engine::Link;
+use crate::eval;
 use crate::graph::Language;
 use crate::heap::Heap;
+use crate::isa::{Insn, Kind};
 use crate::op::{Access, Binary, Compare, Convert, Effect, Fs, Node, Op, Overflowing, Rep, V};
 use crate::program::Program;
 use crate::source::{Fact, Flow, Source, Step};
@@ -92,12 +94,8 @@ impl<'m> PlainFunction<'m> {
 
     /// Whether compiled code goes back where the instruction goes to its target, unless that is often. Of 64-bit products it always does: nothing cheaper
     /// tells whether one fits.
-    pub(crate) fn speculates(program: &Program, f: u32, i: &Insn) -> bool {
-        match *i {
-            Insn::Guard(..) => true,
-            Insn::Try(op, d, ..) => op != Overflowing::Mul || program.module().functions[f as usize].registers[usize::from(d)] == Rep::I32,
-            _ => false,
-        }
+    pub(crate) fn speculates(i: &Insn) -> bool {
+        i.kind == Kind::Guard || matches!(i.kind, Kind::Try(op) if op != Overflowing::Mul || i.ty == Rep::I32)
     }
 
     /// Arithmetic that often does not fit: the result, and whether it does not.
@@ -119,15 +117,33 @@ impl<'m> PlainFunction<'m> {
         (x, h.push(Op::Compare(Compare::Lt, both, zero), Rep::Bool))
     }
 
-    fn ty(&self, r: R) -> Rep {
-        self.function().registers[usize::from(r)]
+    /// The value as one of `ty`: its low bits, or itself with zeros above.
+    fn as_type(h: &mut Cursor<'_, '_>, v: V, ty: Rep) -> V {
+        let inst = h.graph().inst(v);
+        match inst.op {
+            _ if inst.rep == ty => v,
+            Op::Bits(x) => h.push(Op::Bits(eval::low(ty, x)), ty),
+            _ => h.push(Op::Convert(Convert::Bits, v), ty),
+        }
+    }
+
+    fn get(h: &mut Cursor<'_, '_>, r: R, ty: Rep) -> V {
+        let v = h.get(r.into());
+        Self::as_type(h, v, ty)
+    }
+
+    /// A result, as the type the register always has.
+    fn set(&self, h: &mut Cursor<'_, '_>, r: R, v: V) {
+        let v = Self::as_type(h, v, self.function().registers[usize::from(r)]);
+        h.set(r.into(), v);
     }
 
     /// The address of an access; it goes back, to trap, when a byte of it is outside.
-    fn address(&self, h: &mut Cursor<'_, '_>, a: R, offset: u32, bytes: u8) -> V {
+    fn address(&self, h: &mut Cursor<'_, '_>, a: R, offset: u64, bytes: u8) -> V {
         let fs = h.state();
-        let a = h.push(Op::Convert(Convert::Bits, h.get(a.into())), Rep::I64);
-        let last = i64::from(self.program.module().memory) - i64::from(offset) - i64::from(bytes);
+        let a = Self::get(h, a, Rep::I32);
+        let a = Self::as_type(h, a, Rep::I64);
+        let last = i64::from(self.program.module().file.memory) - offset.cast_signed() - i64::from(bytes);
         let inside = if last < 0 {
             h.push(Op::Bits(0), Rep::Bool)
         } else {
@@ -135,7 +151,7 @@ impl<'m> PlainFunction<'m> {
             h.push(Op::Compare(Compare::LeU, a, last), Rep::Bool)
         };
         h.push(Op::Check(inside, true, fs), Rep::None);
-        let base = h.push(Op::Bits(self.program.memory().as_ptr() as u64 + u64::from(offset)), Rep::I64);
+        let base = h.push(Op::Bits(self.program.memory().as_ptr() as u64 + offset), Rep::I64);
         h.push(Op::Binary(Binary::Add, base, a), Rep::I64)
     }
 
@@ -164,19 +180,25 @@ impl<'m> PlainFunction<'m> {
     }
 
     /// Arithmetic that goes to `t` where it does not fit: back, as long as that is seldom.
-    fn fit(&self, h: &mut Cursor<'_, 'm>, op: Overflowing, [d, a, b]: [R; 3], t: u32) -> Flow<Self> {
-        let (ty, pc, a, b) = (self.ty(d), h.pc(), h.get(a.into()), h.get(b.into()));
+    fn fit(&self, h: &mut Cursor<'_, 'm>, op: Overflowing, ty: Rep, [d, b]: [R; 2], t: u32) -> Flow<Self> {
+        let (pc, a, b) = (h.pc(), Self::get(h, d, ty), Self::get(h, b, ty));
         if !self.program.often(self.index, pc) {
             h.assume(Belief::Seldom(self.index, pc));
             let fs = h.state();
             let x = h.push(Op::Overflowing(op, a, b, fs), ty);
-            h.set(d.into(), x);
+            self.set(h, d, x);
             return Flow::Next;
         }
         let (x, over) = Self::overflowing(h, op, ty, a, b);
         // Where it goes then, the register has what it had
-        let x = if h.is_live(d.into()) { h.push(Op::Select(over, h.get(d.into()), x), ty) } else { x };
-        h.set(d.into(), x);
+        let was = h.get(d.into());
+        self.set(h, d, x);
+        if h.is_live(d.into()) {
+            let (x, ty) = (h.get(d.into()), self.function().registers[usize::from(d)]);
+            let was = Self::as_type(h, was, ty);
+            let x = h.push(Op::Select(over, was, x), ty);
+            h.set(d.into(), x);
+        }
         Flow::Branch(over, t, pc + 1)
     }
 
@@ -191,9 +213,9 @@ impl<'m> PlainFunction<'m> {
         if ty == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), ty) }
     }
 
-    fn write_global(&self, h: &mut Cursor<'_, '_>, x: R, g: u32) {
+    fn write_global(&self, h: &mut Cursor<'_, '_>, x: V, g: u32) {
         let fs = h.state();
-        let x = Self::word(h, h.get(x.into()));
+        let x = Self::word(h, x);
         if self.program.settled(g) {
             // Another value is for the interpreter to give it
             h.assume(Belief::Constant(g));
@@ -230,16 +252,6 @@ impl<'m> PlainFunction<'m> {
         }
         true
     }
-
-    /// The registers from `from` on that somebody reads are 0.
-    fn zeros(&self, h: &mut Cursor<'_, '_>, from: usize) {
-        for (r, &ty) in self.function().registers.iter().enumerate().skip(from) {
-            if h.is_live(r) {
-                let zero = h.push(Op::Bits(0), ty);
-                h.set(r, zero);
-            }
-        }
-    }
 }
 
 impl<'m> Source for PlainFunction<'m> {
@@ -259,17 +271,7 @@ impl<'m> Source for PlainFunction<'m> {
     }
 
     fn step(&self, pc: u32) -> Step {
-        let i = &self.function().code[pc as usize];
-        let seldom = matches!(i, Insn::Guard(..) | Insn::Try(..)) && !self.program.often(self.index, pc);
-        let (targets, seldom) = if seldom { (None, i.target()) } else { (i.target(), None) };
-        let caught = self.function().handler(pc).filter(|_| matches!(i, Insn::Call(..) | Insn::Throw(_))).map(|h| h.target);
-        Step {
-            reads: i.reads().map(usize::from).collect(),
-            writes: i.result().map(usize::from).into_iter().collect(),
-            targets: targets.into_iter().collect(),
-            seldom: seldom.into_iter().chain(caught).collect(),
-            next: i.goes_on(),
-        }
+        self.function().step(pc, !self.program.often(self.index, pc))
     }
 
     fn enter(&self, h: &mut Cursor<'_, 'm>) -> Result<(), String> {
@@ -281,16 +283,23 @@ impl<'m> Source for PlainFunction<'m> {
                 h.set(r, v);
             }
         }
-        self.zeros(h, given);
         Ok(())
     }
 
     fn enter_inlined(&self, h: &mut Cursor<'_, 'm>, args: &[V]) -> Result<(), String> {
-        for (r, &v) in args.iter().enumerate() {
-            h.set(r, v);
+        for (r, &v) in (0..).zip(args) {
+            self.set(h, r, v);
         }
-        self.zeros(h, args.len());
         Ok(())
+    }
+
+    /// Both are numbers of the bytecode, of which one is as good as the other.
+    fn join(&self, a: Rep, b: Rep) -> Option<Rep> {
+        if a == b { Some(a) } else { (a != Rep::Word && b != Rep::Word).then_some(Rep::I64) }
+    }
+
+    fn convert(&self, h: &mut Cursor<'_, 'm>, v: V, to: Rep) -> Result<V, String> {
+        Ok(Self::as_type(h, v, to))
     }
 
     fn make(&self, h: &mut Cursor<'_, 'm>, &record: &u32, fields: &[V]) -> Result<V, String> {
@@ -312,112 +321,138 @@ impl<'m> Source for PlainFunction<'m> {
         Ok(())
     }
 
-    #[expect(clippy::too_many_lines, reason = "an arm for each instruction")]
+    #[expect(clippy::too_many_lines, reason = "an arm for each kind")]
     fn translate(&self, h: &mut Cursor<'_, 'm>) -> Result<Flow<Self>, String> {
-        let insn = &self.function().code[h.pc() as usize];
-        let (d, v) = match *insn {
-            Insn::Const(d, x) => (d, h.push(Op::Bits(x), self.ty(d))),
-            Insn::Move(d, a) => (d, h.get(a.into())),
-            Insn::Select(d, c, a, b) => {
-                let (a, b) = (h.real(h.get(a.into()))?, h.real(h.get(b.into()))?);
+        let Insn { kind, ty, from, r: [d, a, b], x, n } = self.function().code[h.pc() as usize];
+        // A target, or the number of something
+        let to = u32::try_from(x).unwrap_or(u32::MAX);
+        let v = match kind {
+            Kind::Const => h.push(Op::Bits(x), ty),
+            Kind::Move => Self::get(h, a, ty),
+            Kind::Select => {
+                let (c, a, d) = (Self::get(h, a, Rep::Bool), Self::get(h, b, ty), Self::get(h, d, ty));
+                let (a, d) = (h.real(a)?, h.real(d)?);
                 // Making the one may have made the other
                 let a = h.real(a)?;
-                (d, h.push(Op::Select(h.get(c.into()), a, b), self.ty(d)))
+                h.push(Op::Select(c, a, d), ty)
             }
-            Insn::Binary(op, d, a, b) => {
-                let (ty, a, b) = (self.ty(d), h.get(a.into()), h.get(b.into()));
+            Kind::Binary(op) => {
+                let (a, b) = (Self::get(h, a, ty), Self::get(h, b, ty));
                 let divides = ty.is_integer() && matches!(op, Binary::Div | Binary::DivU | Binary::Rem | Binary::RemU);
-                (d, if divides { Self::divide(h, op, ty, a, b) } else { h.push(Op::Binary(op, a, b), ty) })
+                if divides { Self::divide(h, op, ty, a, b) } else { h.push(Op::Binary(op, a, b), ty) }
             }
-            Insn::Try(op, d, a, b, t) => return Ok(self.fit(h, op, [d, a, b], t)),
-            Insn::Unary(op, d, a) => (d, h.push(Op::Unary(op, h.get(a.into())), self.ty(d))),
+            Kind::AddImmediate => {
+                let (a, b) = (Self::get(h, a, ty), h.push(Op::Bits(eval::low(ty, x)), ty));
+                h.push(Op::Binary(Binary::Add, a, b), ty)
+            }
+            Kind::Try(op) => return Ok(self.fit(h, op, ty, [d, a], to)),
+            Kind::Unary(op) => {
+                let a = Self::get(h, a, ty);
+                h.push(Op::Unary(op, a), ty)
+            }
+            Kind::Convert(op) => {
+                let a = Self::get(h, a, from);
+                h.push(Op::Convert(op, a), ty)
+            }
             // What is not made is no other object
-            Insn::Compare(op, d, a, b) if [a, b].into_iter().any(|r| h.object(h.get(r.into())).is_some()) => {
+            Kind::Same if [a, b].into_iter().any(|r| h.object(h.get(r.into())).is_some()) => {
                 let same = h.get(a.into()) == h.get(b.into());
-                (d, h.push(Op::Bits((same == (op == Compare::Eq)).into()), Rep::Bool))
+                h.push(Op::Bits(same.into()), Rep::Bool)
             }
-            Insn::New(d, k) => {
-                let fields = self.program.module().records[k as usize].fields.iter().map(|&ty| h.push(Op::Bits(0), ty)).collect();
-                (d, h.create(k, fields))
+            Kind::Same => h.push(Op::Compare(Compare::Eq, h.get(a.into()), h.get(b.into())), Rep::Bool),
+            Kind::Compare(op) => {
+                let (a, b) = (Self::get(h, a, ty), Self::get(h, b, ty));
+                h.push(Op::Compare(op, a, b), Rep::Bool)
             }
-            Insn::Get(d, o, k, i) => {
-                let o = h.get(o.into());
-                let v = match h.object(o) {
-                    Some((&record, fields)) if record == k => fields[i as usize],
+            Kind::New => {
+                let fields = self.program.module().file.records[to as usize].1.iter().map(|&ty| h.push(Op::Bits(0), ty)).collect();
+                h.create(to, fields)
+            }
+            Kind::Get => {
+                let o = h.get(a.into());
+                match h.object(o) {
+                    Some((&record, fields)) if record == to => fields[n as usize],
                     Some(_) => return Ok(Self::trap(h)),
                     None => {
-                        if !Self::check(h, o, k) {
+                        if !Self::check(h, o, to) {
                             return Ok(Self::trap(h));
                         }
-                        if let Some(v) = h.pending(o, Heap::offset(i as usize)?) {
+                        if let Some(v) = h.pending(o, Heap::offset(n as usize)?) {
                             v
                         } else {
                             h.flush()?;
-                            let word = h.push(Op::Load(WORD, o, Heap::offset(i as usize)?), Rep::I64);
-                            if self.ty(d) == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), self.ty(d)) }
+                            let word = h.push(Op::Load(WORD, o, Heap::offset(n as usize)?), Rep::I64);
+                            Self::as_type(h, word, ty)
                         }
                     }
-                };
-                (d, v)
+                }
             }
-            Insn::Set(x, o, k, i) => {
-                let (x, o) = (h.get(x.into()), h.get(o.into()));
+            Kind::Set => {
+                let (x, o) = (Self::get(h, d, ty), h.get(a.into()));
                 match h.object(o).map(|x| *x.0) {
-                    Some(record) if record != k => return Ok(Self::trap(h)),
-                    Some(_) if h.set_field(o, i as usize, x)? => {}
+                    Some(record) if record != to => return Ok(Self::trap(h)),
+                    Some(_) if h.set_field(o, n as usize, x)? => {}
                     _ => {
                         let o = h.real(o)?;
-                        if !Self::check(h, o, k) {
+                        if !Self::check(h, o, to) {
                             return Ok(Self::trap(h));
                         }
                         let x = h.latest(x);
-                        h.put_off(o, Heap::offset(i as usize)?, x);
+                        h.put_off(o, Heap::offset(n as usize)?, x);
                     }
                 }
                 return Ok(Flow::Next);
             }
-            Insn::Compare(op, d, a, b) => (d, h.push(Op::Compare(op, h.get(a.into()), h.get(b.into())), Rep::Bool)),
-            Insn::Convert(op, d, a) => (d, h.push(Op::Convert(op, h.get(a.into())), self.ty(d))),
-            Insn::Load(bytes, signed, d, a, offset) => {
-                let at = self.address(h, a, offset, bytes);
-                (d, h.push(Op::Load(Access { bytes, signed, anywhere: false }, at, 0), self.ty(d)))
+            Kind::Load(bytes, signed) => {
+                let at = self.address(h, a, x, bytes);
+                h.push(Op::Load(Access { bytes, signed, anywhere: false }, at, 0), ty)
             }
-            Insn::Store(bytes, x, a, offset) => {
-                let at = self.address(h, a, offset, bytes);
-                h.push(Op::Store(Access { bytes, signed: false, anywhere: false }, at, 0, h.get(x.into())), Rep::None);
+            Kind::Store(bytes) => {
+                let at = self.address(h, a, x, bytes);
+                let x = Self::get(h, d, ty);
+                h.push(Op::Store(Access { bytes, signed: false, anywhere: false }, at, 0, x), Rep::None);
                 return Ok(Flow::Next);
             }
-            Insn::Jump(t) => return Ok(Flow::Jump(t)),
-            Insn::If(want, c, t) => {
-                let (c, next) = (h.get(c.into()), h.pc() + 1);
-                return Ok(if want { Flow::Branch(c, t, next) } else { Flow::Branch(c, next, t) });
+            Kind::Jump => return Ok(Flow::Jump(to)),
+            Kind::Branch(op) => {
+                let (a, b, next) = (Self::get(h, d, ty), Self::get(h, a, ty), h.pc() + 1);
+                let c = h.push(Op::Compare(op, a, b), Rep::Bool);
+                return Ok(Flow::Branch(c, to, next));
             }
-            Insn::Read(d, g) => (d, self.read(h, g, self.ty(d))),
-            Insn::Write(x, g) => {
-                self.write_global(h, x, g);
+            Kind::If(want) => {
+                let (c, next) = (Self::get(h, d, Rep::Bool), h.pc() + 1);
+                return Ok(if want { Flow::Branch(c, to, next) } else { Flow::Branch(c, next, to) });
+            }
+            Kind::Read => self.read(h, to, ty),
+            Kind::Write => {
+                let x = Self::get(h, d, ty);
+                self.write_global(h, x, to);
                 return Ok(Flow::Next);
             }
-            Insn::Guard(c, t) if self.program.often(self.index, h.pc()) => return Ok(Flow::Branch(h.get(c.into()), h.pc() + 1, t)),
-            Insn::Guard(c, _) => {
-                h.assume(Belief::Seldom(self.index, h.pc()));
+            Kind::Guard => {
+                let (c, pc) = (Self::get(h, d, Rep::Bool), h.pc());
+                if self.program.often(self.index, pc) {
+                    return Ok(Flow::Branch(c, pc + 1, to));
+                }
+                h.assume(Belief::Seldom(self.index, pc));
                 let fs = h.state();
-                h.push(Op::Check(h.get(c.into()), true, fs), Rep::None);
+                h.push(Op::Check(c, true, fs), Rep::None);
                 return Ok(Flow::Next);
             }
-            Insn::Call(d, f, ref args) => {
-                let args: Vec<V> = args.iter().map(|&a| h.get(a.into())).collect();
-                let callee = Self { index: f, ..*self };
+            Kind::Call => {
+                let args: Vec<V> = self.function().code[h.pc() as usize].window().map(|r| h.get(r)).collect();
+                let callee = Self { index: to, ..*self };
                 if h.may_inline(&callee) {
                     self.link.room(h);
                     return Ok(Flow::Inline { callee, args, ret: d.into() });
                 }
                 let args = args.into_iter().map(|a| h.real(a)).collect::<Result<Vec<_>, _>>()?;
-                (d, self.link.call(h, f, &args, d.into(), self.ty(d))?)
+                self.link.call(h, to, &args, d.into(), ty)?
             }
-            Insn::Return(a) => return Ok(Flow::Return(h.get(a.into()))),
-            Insn::Trap | Insn::Throw(_) => return Ok(Self::trap(h)),
+            Kind::Return => return Ok(Flow::Return(Self::get(h, d, ty))),
+            Kind::Trap | Kind::Throw => return Ok(Self::trap(h)),
         };
-        h.set(d.into(), v);
+        self.set(h, d, v);
         Ok(Flow::Next)
     }
 }

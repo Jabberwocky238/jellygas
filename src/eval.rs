@@ -1,4 +1,4 @@
-//! What each operation gives, as the interpreter has it: on words whose high bits are 0.
+//! What each operation gives, as the interpreter has it: on the low bits of words, which gives one whose high bits are 0.
 
 #![expect(clippy::inline_always, reason = "the operation and the type are constants where a step calls these, and little is left")]
 
@@ -42,6 +42,7 @@ fn width(ty: Rep) -> u32 {
 
 #[inline(always)]
 pub(crate) fn binary(op: Binary, ty: Rep, a: u64, b: u64) -> Result<u64, Trap> {
+    let (a, b) = (low(ty, a), low(ty, b));
     if ty.is_float() {
         let (x, y) = (float(ty, a), float(ty, b));
         // Total order puts -0 below 0
@@ -119,6 +120,7 @@ pub(crate) fn overflowing(op: Overflowing, ty: Rep, a: u64, b: u64) -> Option<u6
 
 #[inline(always)]
 pub(crate) fn unary(op: Unary, ty: Rep, a: u64) -> u64 {
+    let a = low(ty, a);
     if ty.is_float() {
         let sign = 1 << (if ty == Rep::F32 { 31 } else { 63 });
         let x = float(ty, a);
@@ -155,6 +157,7 @@ pub(crate) fn unary(op: Unary, ty: Rep, a: u64) -> u64 {
 #[inline(always)]
 #[expect(clippy::float_cmp, reason = "that is the operation")]
 pub(crate) fn compare(op: Compare, ty: Rep, a: u64, b: u64) -> bool {
+    let (a, b) = (low(ty, a), low(ty, b));
     if ty.is_float() {
         let (x, y) = (float(ty, a), float(ty, b));
         return match op {
@@ -179,6 +182,7 @@ pub(crate) fn compare(op: Compare, ty: Rep, a: u64, b: u64) -> bool {
 #[inline(always)]
 #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "that is what is asked for: they saturate and round")]
 pub(crate) fn convert(op: Convert, from: Rep, to: Rep, a: u64) -> u64 {
+    let a = low(from, a);
     let (x, f) = (signed(from, a), float(from, a));
     match (op, to) {
         (Convert::Bits, _) => low(to, a),

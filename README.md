@@ -34,10 +34,10 @@ Arrows are dependencies, and there are no others:
 | `graph` | The SSA graph, operations, frame states, the validity check | `frame` |
 | `build` | Bytecode to graph: control flow, merges, loops, inlining, virtual objects, delayed stores | `graph` `frame` |
 | `opt` | Simplifying phis, hoisting out of loops, removing dead code, expanding the language's nodes | `graph` |
-| `backend` | Graph to machine code, installing it, exits; **the only layer that knows mliruno** | `graph` |
+| `backend` | Graph to machine code, installing it, exits; **the only layer of the engine that knows mliruno** | `graph` |
 | `stack` | Frames, register windows, calls, unwinding, showing references to the collector | `frame` |
 | `engine` | Hotness, starting compilation, entering machine code, restoring frames after an exit | all of the above |
-| `bytecode` | The engine's own bytecode; to the engine it is just another language | all of the above |
+| `bytecode` | The engine's own bytecode, declared with mliruno's op macro; to the engine it is just another language | all of the above |
 
 The engine has no notion of any particular language, and depends on neither `j8*` nor paragc.
 
@@ -57,7 +57,7 @@ Every point that may exit has a `FrameState`: the instruction the interpreter go
 
 ### Files
 
-`src/` is flat, without folders. Each file belongs to one layer. `tests/layers.rs` checks that it refers only to the layers the table above allows, and that mliruno appears only in `backend`:
+`src/` is flat, without folders. Each file belongs to one layer. `tests/layers.rs` checks that it refers only to the layers the table above allows, and that mliruno appears only in `backend` and `bytecode`:
 
 | Layer | Files |
 |---|---|
@@ -68,7 +68,7 @@ Every point that may exit has a `FrameState`: the instruction the interpreter go
 | `backend` | `unit.rs` `lower.rs` `native.rs` `code.rs` |
 | `stack` | `stack.rs` |
 | `engine` | `engine.rs` `inbox.rs` (machine code made in the background comes back through it, without locks) |
-| `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs` (building graphs) `program.rs` `steps.rs` (interpreting) |
+| `bytecode` | `instructions.rs` (what the instructions are) `isa.rs` (registers, types, the dialect) `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs` (building graphs) `program.rs` `steps.rs` (interpreting) |
 
 ### Core types and traits
 
@@ -116,7 +116,7 @@ Each step was measured and kept only if it was faster. On an M-series Mac (`carg
 | list (making objects) | 2.32 ms | 1.50 ms |
 | fib (calls) | 8.8 ms | 5.7 ms |
 
-Compiling every function of the fixtures takes 23.7 ms on 1 thread, 14.1 on 2, 9.4 on 4 and 7.8 on 8.
+The table is from before the bytecode was redesigned; since then the handlers are as fast or faster (table: 5.3 ms). Compiling every function of the fixtures takes 23.7 ms on 1 thread, 14.1 on 2, 9.4 on 4 and 7.8 on 8.
 Fusing a comparison with the jump after it was tried: some programs got a tenth faster, others a tenth slower, so it was not kept.
 
 ## Status
@@ -153,18 +153,38 @@ What the interpreter then arrives at is the function's result, so the caller nee
 It tests the engine without any other language, and is the first user of `Source` and `Stack`. `Program` interprets it, and `Engine` replaces functions or loops with
 machine code; either way the results, the memory and the fuel left are the same.
 
-- Types belong to registers and are not written on instructions; registers that are not parameters start at 0.
-- Speculation is part of the instructions: `guard r, L` and `add.try d, a, b, L` go to L when they fail, which is where machine code goes back to the interpreter.
-- `throw r` throws an i64; `catch from, to, L, r` catches what a range of instructions, and the functions they call, throw. Traps cannot be caught.
-- `record` declares the fields of an object, for `new`, `get` and `set`. A reference cannot be used as a number, and objects are freed only with the `Program`.
-- `.j8s` is text, one instruction per line, with comments after `;`. `Module::parse` reads it and `Display` writes it.
-- `.j8c` is binary; `src/binary.rs` describes the format. A module has exactly one encoding, and anything else is rejected.
+```
+//! fib(20) = 6765
+fib:
+  li i32 r1, 2
+  br lt i32 r0, r1, .small      // .small is known in fib only
+  li i32 r2, 1
+  sub i32 r2, r0, r2
+  call i32 r2, fib, 2           // r0 of the callee is r2 here, and so is the result
+  sub i32 r3, r0, r1
+  call i32 r3, fib, 3
+  add i32 r0, r2, r3
+.small:
+  ret i32 r0
+```
 
-In `tests/j8s`, each `.j8s` has its `.j8c` beside it, and begins with what its functions should give:
+- **Instructions are declared with mliruno's `#[mlir::op]`** (`src/instructions.rs`). Both the text and the 64-bit words come from that; nothing else encodes, decodes, assembles or disassembles.
+- **Functions are not declared.** A label that does not start with `.` is an entry; `.x` is a label inside one, and jumps stay inside. The registers an entry reads before it writes them are its
+  parameters, and its `ret`s say what it returns.
+- **Registers have no type**; instructions do. An operand is the low bits of a register, and a result has zeros above it. `rN` is a number and `oN` a reference. Within an entry a number stands for
+  only one of the two, so a reference can be neither used as a number nor forged.
+- `call ty d, entry, n`: the callee's registers begin at the caller's nth, where the arguments already are, so nothing is copied.
+- Speculation is part of the instructions: `guard r, .L` and `add.try ty d, b, .L` go to .L when they fail, which is where machine code goes back to the interpreter.
+- `throw r` throws an i64; `catch .from, .to, .L, r` catches what a range of instructions, and the entries they call, throw. Traps cannot be caught.
+- `record` declares the fields of an object, for `new`, `get` and `set`. Objects are freed only with the `Program`.
+- `.j8s` is text, one instruction per line, with comments after `//`. `Module::parse` reads it and `Display` writes it.
+- `.j8c` is binary; `src/binary.rs` describes the format. A module has exactly one encoding, and anything else is rejected. Whoever has a `Module` has one that was checked.
+
+In `tests/j8s`, each `.j8s` has its `.j8c` beside it, and begins with what its entries should give:
 
 ```
-;! sum(65537) = 2147516416.0 exits 1
-;! sum(1000000) fuel 100 = trap out of fuel
+//! sum(65537) = 2147516416.0 exits 1
+//! sum(1000000) fuel 100 = trap out of fuel
 ```
 
 After changing an example, rewrite the `.j8c` files with `J8C_BLESS=1 cargo test --test bytecode`.

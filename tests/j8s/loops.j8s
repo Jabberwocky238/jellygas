@@ -1,170 +1,136 @@
-; Loops of other shapes: one in another, one entered in two ways, one without an end, a guard that holds until it does not, a start that is a loop.
-;! table(12, 12) = 6084
-;! table(0, 5) = 0
-;! two(true, 10) = 10
-;! two(false, 10) = 11
-;! forever() fuel 1000 = trap out of fuel
-;! guarded(100, 50) = 1050 exits 1
-;! guarded(100, 1000) = 100 exits 0
-;! down(5) = 0
-;! swap(3, 1, 2) = 2
-;! swap(4, 1, 2) = 1
-;! never(1) = trap unreachable
-;! never(0) = 5
-;! late(3) = 4
-;! kept(3) = 45
-;! late(-1) = trap unreachable
+// Loops of other shapes: one in another, one entered in two ways, one without an end, a guard that holds until it does not, a start that is a loop.
+//! table(12, 12) = 6084
+//! table(0, 5) = 0
+//! two(1, 10) = 10
+//! two(0, 10) = 11
+//! forever() fuel 1000 = trap out of fuel
+//! guarded(100, 50) = 1050 exits 1
+//! guarded(100, 1000) = 100 exits 0
+//! down(5) = 0
+//! swap(3, 1, 2) = 2
+//! swap(4, 1, 2) = 1
+//! never(1) = trap unreachable
+//! never(0) = 5
+//! late(3) = 4
+//! kept(3) = 45
+//! late(-1) = trap unreachable
 
-fn table(r0: i32, r1: i32) -> i32 {
-  reg r2, r3, r4, r5, r6: i32
-  reg r7: bool
-  const r6, 1
-rows:
-  lt r7, r2, r0
-  ifnot r7, done
-  add r2, r2, r6
-  const r3, 0
-columns:
-  lt r7, r3, r1
-  ifnot r7, rows
-  add r3, r3, r6
-  mul r4, r2, r3
-  add r5, r5, r4
-  jump columns
-done:
-  ret r5
-}
+table:
+  li i32 r2, 0
+  li i32 r5, 0
+.rows:
+  br le i32 r0, r2, .done
+  addi i32 r2, r2, 1
+  li i32 r3, 0
+.columns:
+  br le i32 r1, r3, .rows
+  addi i32 r3, r3, 1
+  mul i32 r4, r2, r3
+  add i32 r5, r5, r4
+  j .columns
+.done:
+  ret i32 r5
 
-fn two(r0: bool, r1: i32) -> i32 {
-  reg r2, r3: i32
-  reg r4: bool
-  const r3, 1
-  if r0, second
-first:
-  add r2, r2, r3
-second:
-  le r4, r1, r2
-  ifnot r4, first
-  ifnot r0, more
-  ret r2
-more:
-  add r2, r2, r3
-  ret r2
-}
+two:
+  li i32 r2, 0
+  brt r0, .second
+.first:
+  addi i32 r2, r2, 1
+.second:
+  br lt i32 r2, r1, .first
+  brf r0, .more
+  ret i32 r2
+.more:
+  addi i32 r2, r2, 1
+  ret i32 r2
 
-fn forever() -> i32 {
-here:
-  jump here
-}
+forever:
+.here:
+  j .here
 
-; Counts by 1, and by 20 from k on
-fn guarded(r0: i32, r1: i32) -> i32 {
-  reg r2, r3, r4, r5: i32
-  reg r6: bool
-  const r5, 1
-loop:
-  lt r6, r3, r0
-  ifnot r6, done
-  lt r6, r3, r1
-  guard r6, late
-  add r2, r2, r5
-on:
-  add r3, r3, r5
-  jump loop
+// Counts by 1, and by 20 from k on
+guarded:
+  li i32 r2, 0
+  li i32 r3, 0
+.loop:
+  br le i32 r0, r3, .done
+  cmp lt i32 r6, r3, r1
+  guard r6, .late
+  addi i32 r2, r2, 1
+.on:
+  addi i32 r3, r3, 1
+  j .loop
+.late:
+  addi i32 r2, r2, 20
+  j .on
+.done:
+  ret i32 r2
+
+down:
+  li i32 r1, 1
+  sub i32 r0, r0, r1
+  li i32 r1, 0
+  br ne i32 r0, r1, .again
+  ret i32 r0
+.again:
+  li i32 r1, 1
+  sub i32 r0, r0, r1
+  li i32 r1, 0
+  br ne i32 r0, r1, .again
+  ret i32 r0
+
+// Two registers change places each round
+swap:
+  li i32 r5, 0
+.loop:
+  mv i32 r3, r1
+  mv i32 r1, r2
+  mv i32 r2, r3
+  addi i32 r0, r0, -1
+  br ne i32 r0, r5, .loop
+  ret i32 r1
+
+never:
+  li i32 r1, 0
+  br eq i32 r0, r1, .fine
+  trap
+.fine:
+  li i32 r1, 5
+  ret i32 r1
+
+// Its loop is come into only where the call that never returns is not made
 late:
-  const r4, 20
-  add r2, r2, r4
-  jump on
-done:
-  ret r2
-}
+  li i32 r2, 0
+  li i32 r1, 1
+  br le i32 r2, r0, .over
+  call i32 r2, stuck, 0
+.loop:
+  add i32 r2, r2, r1
+  br le i32 r2, r0, .loop
+  ret i32 r2
+.over:
+  j .loop
 
-fn down(r0: i32) -> i32 {
-  reg r1: i32
-  reg r2: bool
-  const r1, 1
-  sub r0, r0, r1
-  const r1, 0
-  ne r2, r0, r1
-  if r2, again
-  ret r0
-again:
-  const r1, 1
-  sub r0, r0, r1
-  const r1, 0
-  ne r2, r0, r1
-  if r2, again
-  ret r0
-}
-
-; Two registers change places each round
-fn swap(r0: i32, r1: i32, r2: i32) -> i32 {
-  reg r3, r4, r5: i32
-  reg r6: bool
-  const r4, 1
-loop:
-  mov r3, r1
-  mov r1, r2
-  mov r2, r3
-  sub r0, r0, r4
-  ne r6, r0, r5
-  if r6, loop
-  ret r1
-}
-
-fn never(r0: i32) -> i32 {
-  reg r1: i32
-  reg r2: bool
-  eq r2, r0, r1
-  if r2, fine
+stuck:
   trap
-fine:
-  const r1, 5
-  ret r1
-}
 
-; Its loop is come into only where the call that never returns is not made
-fn late(r0: i32) -> i32 {
-  reg r1, r2: i32
-  reg r3: bool
-  const r1, 1
-  lt r3, r0, r2
-  ifnot r3, over
-  call r2, stuck
-loop:
-  add r2, r2, r1
-  le r3, r2, r0
-  if r3, loop
-  ret r2
-over:
-  jump loop
-}
+// Compiled, the call never returns; what is read after it is still there when the interpreter goes on
+kept:
+  li i32 r3, 42
+  add i32 r1, r0, r3
+  j .loop
+.after:
+  add i32 r1, r1, r2
+  ret i32 r1
+.loop:
+  call i32 r2, spins, 0
+  j .after
 
-fn stuck() -> i32 {
-  trap
-}
-
-; Compiled, the call never returns; what is read after it is still there when the interpreter goes on
-fn kept(r0: i32) -> i32 {
-  reg r1, r2, r3: i32
-  reg r4: bool
-  const r3, 42
-  add r1, r0, r3
-  jump loop
-after:
-  add r1, r1, r2
-  ret r1
-loop:
-  call r2, spins
-  jump after
-}
-
-fn spins() -> i32 {
-  reg r0: i32
-  reg r1: bool
-loop:
-  guard r1, out
-  jump loop
-out:
-  ret r0
-}
+spins:
+  li i32 r0, 0
+  li i32 r1, 0
+.loop:
+  guard r1, .out
+  j .loop
+.out:
+  ret i32 r0

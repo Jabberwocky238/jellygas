@@ -31,11 +31,10 @@ fn main() {
     println!("{:<12}{:>14}{:>14}", "", "interpreted", "compiled");
     for (file, name, args) in RUNS {
         let m = module(file);
-        let f = m.functions.iter().position(|f| f.name == name).expect("the function");
-        let f = u32::try_from(f).expect("a few functions");
+        let f = m.entry(name).expect("the entry");
         let [interpreted, compiled] = [false, true].map(|compiled| {
             least(|| {
-                let mut e = Engine::new(Program::new(m.clone()).expect("a sound module"), &backend, Never).expect("an engine");
+                let mut e = Engine::new(Program::new(m.clone()), &backend, Never).expect("an engine");
                 if compiled {
                     e.compile(&SingleThreadExecutor, &[(f, 0)]).remove(0).expect("code");
                 }
@@ -48,12 +47,12 @@ fn main() {
     }
     let modules: Vec<Module> = ["calls", "floats", "loops", "memory", "numbers", "objects", "throws"].map(module).into();
     // A module at a time
-    let whole: Vec<_> = modules.iter().map(|m| (m, (0..).zip(&m.functions).map(|(f, _)| (f, 0)).collect::<Vec<_>>())).collect();
+    let whole: Vec<_> = modules.iter().map(|m| (m, (0..).zip(m.entries()).map(|(f, _)| (f, 0)).collect::<Vec<_>>())).collect();
     println!();
     for threads in [1, 2, 4, 8] {
         let exec = MultiThreadExecutor::from(NonZeroUsize::new(threads).expect("some"));
         let all = least(|| {
-            let engines: Vec<_> = whole.iter().map(|(m, _)| Engine::new(Program::new((*m).clone()).expect("a sound module"), &backend, Never).expect("an engine")).collect();
+            let engines: Vec<_> = whole.iter().map(|(m, _)| Engine::new(Program::new((*m).clone()), &backend, Never).expect("an engine")).collect();
             let start = Instant::now();
             for (e, (_, what)) in engines.iter().zip(&whole) {
                 assert!(e.compile(&exec, what).iter().all(Result::is_ok));
@@ -67,11 +66,11 @@ fn main() {
     let exec = MultiThreadExecutor::from(NonZeroUsize::new(4).expect("some"));
     for (file, name, args) in RUNS {
         let m = module(file);
-        let f = m.function(name).expect("the function");
+        let f = m.entry(name).expect("the entry");
         let [here, behind] = [false, true].map(|behind| {
             least(|| {
                 exec.scope(|s| {
-                    let e = Engine::new(Program::new(m.clone()).expect("a sound module"), &backend, After(100)).expect("an engine");
+                    let e = Engine::new(Program::new(m.clone()), &backend, After(100)).expect("an engine");
                     let mut e = if behind { e.behind(s) } else { e };
                     let start = Instant::now();
                     e.run(f, args, i64::MAX).expect("a result");

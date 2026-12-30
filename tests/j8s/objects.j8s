@@ -1,361 +1,301 @@
-; Objects: compiled code makes only those somebody has to see, and stores to them when somebody may look.
-;! local(3, 4) = 25 exits 0 made 0
-;! null() = trap bad reference
-;! other() = trap bad reference
-;! same() = 10
-;! sum(1000) = 499500 exits 0 made 0
-;! replaced(10) = 1023 exits 0 made 0
-;! list(100) = 5050 exits 0 made 100
-;! escapes(5) = 12 exits 0 made 1
-;! seldom(5) = 5 exits 0 made 0
-;! seldom(-5) = 90 exits 1 made 2
-;! passed(7) = 21 exits 0 made 0
-;! either(true) = 1 exits 0 made 2
-;! either(false) = 2 exits 0 made 2
-;! merged(true) = 11 exits 0 made 0
-;! merged(false) = 12 exits 0 made 0
-;! circle(4) = 4
-;! swapped(5) = 2
-;! swapped(6) = 1
-;! aliased(8) = 9
-;! thrown(1) = 5
-;! sometimes(10) = 45
+// Objects: compiled code makes only those somebody has to see, and stores to them when somebody may look.
+//! local(3, 4) = 25 exits 0 made 0
+//! null() = trap bad reference
+//! other() = trap bad reference
+//! same() = 10
+//! sum(1000) = 499500 exits 0 made 0
+//! replaced(10) = 1023 exits 0 made 0
+//! list(100) = 5050 exits 0 made 100
+//! escapes(5) = 12 exits 0 made 1
+//! seldom(5) = 5 exits 0 made 0
+//! seldom(-5) = 90 exits 1 made 2
+//! passed(7) = 21 exits 0 made 0
+//! either(1) = 1 exits 0 made 2
+//! either(0) = 2 exits 0 made 2
+//! merged(1) = 11 exits 0 made 0
+//! merged(0) = 12 exits 0 made 0
+//! circle(4) = 4
+//! swapped(5) = 2
+//! swapped(6) = 1
+//! aliased(8) = 9
+//! thrown(1) = 5
+//! sometimes(10) = 45
 
-record pair(i64, i64)
-record node(i64, ref)
-record "a b"(ref, bool, f32, f64, i32)
+record pair i64, i64
+record node i64, ref
+record a.b ref, i32, f32, f64, i32
 
-fn local(r0: i64, r1: i64) -> i64 {
-  reg r2: ref
-  new r2, pair
-  set r0, r2, pair, 0
-  set r1, r2, pair, 1
-  get r0, r2, pair, 0
-  mul r0, r0, r0
-  get r1, r2, pair, 1
-  mul r1, r1, r1
-  add r0, r0, r1
-  ret r0
-}
+local:
+  new o2, pair
+  set i64 r0, o2, pair.0
+  set i64 r1, o2, pair.1
+  get i64 r0, o2, pair.0
+  mul i64 r0, r0, r0
+  get i64 r1, o2, pair.1
+  mul i64 r1, r1, r1
+  add i64 r0, r0, r1
+  ret i64 r0
 
-fn null() -> i64 {
-  reg r0: i64
-  reg r1: ref
-  get r0, r1, pair, 0
-  ret r0
-}
+null:
+  null o1
+  get i64 r0, o1, pair.0
+  ret i64 r0
 
-fn other() -> i64 {
-  reg r0: i64
-  reg r1: ref
-  new r1, pair
-  get r0, r1, node, 0
-  ret r0
-}
+other:
+  new o1, pair
+  get i64 r0, o1, node.0
+  ret i64 r0
 
-fn same() -> i32 {
-  reg r0, r1: ref
-  reg r2: bool
-  reg r3, r4: i32
-  new r0, pair
-  new r1, pair
-  eq r2, r0, r1
-  if r2, bad
-  mov r1, r0
-  eq r2, r0, r1
-  ifnot r2, bad
-  const r1, null
-  ne r2, r0, r1
-  ifnot r2, bad
-  const r3, 10
-bad:
-  ret r3
-}
+same:
+  li i32 r3, 0
+  new o0, pair
+  new o1, pair
+  same r2, o0, o1
+  brt r2, .bad
+  mvo o1, o0
+  same r2, o0, o1
+  brf r2, .bad
+  null o1
+  same r2, o0, o1
+  brt r2, .bad
+  li i32 r3, 10
+.bad:
+  ret i32 r3
 
-; One object, changed in every round
-fn sum(r0: i64) -> i64 {
-  reg r1: ref
-  reg r2, r3, r4: i64
-  reg r5: bool
-  new r1, pair
-  const r4, 1
-loop:
-  get r2, r1, pair, 0
-  lt r5, r2, r0
-  ifnot r5, done
-  get r3, r1, pair, 1
-  add r3, r3, r2
-  set r3, r1, pair, 1
-  add r2, r2, r4
-  set r2, r1, pair, 0
-  jump loop
-done:
-  get r3, r1, pair, 1
-  ret r3
-}
-
-; A new one in every round, from the last
-fn replaced(r0: i64) -> i64 {
-  reg r1, r2: ref
-  reg r3, r4: i64
-  reg r5: bool
-  new r1, pair
-  const r4, 1
-loop:
-  new r2, pair
-  get r3, r1, pair, 0
-  add r3, r3, r3
-  add r3, r3, r4
-  set r3, r2, pair, 0
-  mov r1, r2
-  sub r0, r0, r4
-  const r3, 0
-  ne r5, r0, r3
-  if r5, loop
-  get r3, r1, pair, 0
-  ret r3
-}
-
-fn list(r0: i64) -> i64 {
-  reg r1, r2: ref
-  reg r3, r4: i64
-  reg r5: ref
-  reg r6: bool
-  const r4, 1
-make:
-  new r2, node
-  set r0, r2, node, 0
-  set r1, r2, node, 1
-  mov r1, r2
-  sub r0, r0, r4
-  ne r6, r0, r3
-  if r6, make
+// One object, changed in every round
 sum:
-  get r4, r1, node, 0
-  add r3, r3, r4
-  get r1, r1, node, 1
-  ne r6, r1, r5
-  if r6, sum
-  ret r3
-}
+  new o1, pair
+.loop:
+  get i64 r2, o1, pair.0
+  br le i64 r0, r2, .done
+  get i64 r3, o1, pair.1
+  add i64 r3, r3, r2
+  set i64 r3, o1, pair.1
+  addi i64 r2, r2, 1
+  set i64 r2, o1, pair.0
+  j .loop
+.done:
+  get i64 r3, o1, pair.1
+  ret i64 r3
 
-fn deep(r0: ref, r1: i64) -> i64 {
-  reg r2, r3: i64
-  reg r4: bool
-  eq r4, r1, r2
-  if r4, there
-  const r3, 1
-  sub r1, r1, r3
-  call r2, deep, r0, r1
-  ret r2
-there:
-  get r2, r0, pair, 0
-  add r2, r2, r2
-  set r2, r0, pair, 0
-  ret r2
-}
+// A new one in every round, from the last
+replaced:
+  new o1, pair
+.loop:
+  new o2, pair
+  get i64 r3, o1, pair.0
+  add i64 r3, r3, r3
+  addi i64 r3, r3, 1
+  set i64 r3, o2, pair.0
+  mvo o1, o2
+  addi i64 r0, r0, -1
+  li i64 r3, 0
+  br ne i64 r0, r3, .loop
+  get i64 r3, o1, pair.0
+  ret i64 r3
 
-; Somebody else gets it: it has what was stored, and what they stored is seen
-fn escapes(r0: i64) -> i64 {
-  reg r1: ref
-  reg r2, r3: i64
-  new r1, pair
-  const r2, 1
-  add r2, r2, r0
-  set r2, r1, pair, 0
-  const r3, 9
-  call r2, deep, r1, r3
-  get r2, r1, pair, 0
-  ret r2
-}
+list:
+  null o1
+  li i64 r3, 0
+  null o5
+  li i64 r4, 1
+.make:
+  new o2, node
+  set i64 r0, o2, node.0
+  seto o1, o2, node.1
+  mvo o1, o2
+  sub i64 r0, r0, r4
+  br ne i64 r0, r3, .make
+.sum:
+  get i64 r4, o1, node.0
+  add i64 r3, r3, r4
+  geto o1, o1, node.1
+  same r6, o1, o5
+  brf r6, .sum
+  ret i64 r3
 
-; It is made, with what is in it, only when the guard fails
-fn seldom(r0: i64) -> i64 {
-  reg r1, r2: ref
-  reg r3: i64
-  reg r4: bool
-  reg r5: ref
-  new r1, node
-  new r2, pair
-  set r2, r1, node, 1
-  set r0, r1, node, 0
-  set r0, r2, pair, 1
-  lt r4, r3, r0
-  guard r4, late
-  get r3, r1, node, 0
-  ret r3
-late:
-  get r3, r1, node, 0
-  const r0, 100
-  add r3, r3, r0
-  get r5, r1, node, 1
-  get r0, r5, pair, 1
-  add r3, r3, r0
-  ret r3
-}
+deep:
+  li i64 r2, 0
+  br eq i64 r1, r2, .there
+  li i64 r3, 1
+  sub i64 r1, r1, r3
+  call i64 r2, deep, 0
+  ret i64 r2
+.there:
+  get i64 r2, o0, pair.0
+  add i64 r2, r2, r2
+  set i64 r2, o0, pair.0
+  ret i64 r2
 
-fn third(r0: ref) -> i64 {
-  reg r1, r2: i64
-  get r1, r0, pair, 0
-  add r2, r1, r1
-  add r1, r1, r2
-  set r1, r0, pair, 1
-  ret r2
-}
+// Somebody else gets it: it has what was stored, and what they stored is seen
+escapes:
+  new o1, pair
+  li i64 r2, 1
+  add i64 r2, r2, r0
+  set i64 r2, o1, pair.0
+  li i64 r3, 9
+  mvo o4, o1
+  mv i64 r5, r3
+  call i64 r2, deep, 4
+  get i64 r2, o1, pair.0
+  ret i64 r2
 
-fn passed(r0: i64) -> i64 {
-  reg r1: ref
-  reg r2: i64
-  new r1, pair
-  set r0, r1, pair, 0
-  call r2, third, r1
-  get r2, r1, pair, 1
-  ret r2
-}
+// It is made, with what is in it, only when the guard fails
+seldom:
+  li i64 r3, 0
+  new o1, node
+  new o2, pair
+  seto o2, o1, node.1
+  set i64 r0, o1, node.0
+  set i64 r0, o2, pair.1
+  cmp lt i64 r4, r3, r0
+  guard r4, .late
+  get i64 r3, o1, node.0
+  ret i64 r3
+.late:
+  get i64 r3, o1, node.0
+  li i64 r0, 100
+  add i64 r3, r3, r0
+  geto o5, o1, node.1
+  get i64 r0, o5, pair.1
+  add i64 r3, r3, r0
+  ret i64 r3
 
-; Which it is is not known where the ways meet
-fn either(r0: bool) -> i64 {
-  reg r1, r2: ref
-  reg r3: i64
-  new r1, pair
-  new r2, pair
-  const r3, 1
-  set r3, r1, pair, 0
-  const r3, 2
-  set r3, r2, pair, 0
-  select r1, r0, r1, r2
-  get r3, r1, pair, 0
-  ret r3
-}
+third:
+  get i64 r1, o0, pair.0
+  add i64 r2, r1, r1
+  add i64 r1, r1, r2
+  set i64 r1, o0, pair.1
+  ret i64 r2
 
-fn merged(r0: bool) -> i64 {
-  reg r1: ref
-  reg r2, r3: i64
-  new r1, pair
-  const r2, 10
-  set r2, r1, pair, 1
-  if r0, one
-  const r2, 2
-  jump both
-one:
-  const r2, 1
+passed:
+  new o1, pair
+  set i64 r0, o1, pair.0
+  call i64 r2, third, 1
+  get i64 r2, o1, pair.1
+  ret i64 r2
+
+// Which it is is not known where the ways meet
+either:
+  new o1, pair
+  new o2, pair
+  li i64 r3, 1
+  set i64 r3, o1, pair.0
+  li i64 r3, 2
+  set i64 r3, o2, pair.0
+  selo o2, r0, o1
+  mvo o1, o2
+  get i64 r3, o1, pair.0
+  ret i64 r3
+
+merged:
+  new o1, pair
+  li i64 r2, 10
+  set i64 r2, o1, pair.1
+  brt r0, .one
+  li i64 r2, 2
+  j .both
+.one:
+  li i64 r2, 1
+.both:
+  set i64 r2, o1, pair.0
+  brt r0, .on
+  set i64 r2, o1, pair.0
+.on:
+  get i64 r2, o1, pair.0
+  get i64 r3, o1, pair.1
+  add i64 r2, r2, r3
+  ret i64 r2
+
+// It has itself in it
+circle:
+  new o1, node
+  new o2, node
+  seto o2, o1, node.1
+  seto o1, o2, node.1
+  set i64 r0, o1, node.0
+  geto o2, o1, node.1
+  geto o2, o2, node.1
+  get i64 r3, o2, node.0
+  ret i64 r3
+
+// Two that change places each round
+swapped:
+  new o1, pair
+  new o2, pair
+  li i64 r4, 1
+  set i64 r4, o1, pair.0
+  li i64 r5, 2
+  set i64 r5, o2, pair.0
+  li i64 r5, 0
+.loop:
+  mvo o3, o1
+  mvo o1, o2
+  mvo o2, o3
+  sub i64 r0, r0, r4
+  br ne i64 r0, r5, .loop
+  get i64 r4, o1, pair.0
+  ret i64 r4
+
 both:
-  set r2, r1, pair, 0
-  if r0, on
-  set r2, r1, pair, 0
-on:
-  get r2, r1, pair, 0
-  get r3, r1, pair, 1
-  add r2, r2, r3
-  ret r2
-}
+  set i64 r2, o0, pair.0
+  li i64 r3, 1
+  add i64 r3, r3, r2
+  set i64 r3, o1, pair.0
+  get i64 r3, o0, pair.0
+  ret i64 r3
 
-; It has itself in it
-fn circle(r0: i64) -> i64 {
-  reg r1, r2: ref
-  reg r3: i64
-  new r1, node
-  new r2, node
-  set r2, r1, node, 1
-  set r1, r2, node, 1
-  set r0, r1, node, 0
-  get r2, r1, node, 1
-  get r2, r2, node, 1
-  get r3, r2, node, 0
-  ret r3
-}
+// Two references to one object, of which the callee does not know that
+aliased:
+  new o1, pair
+  li i64 r2, 9
+  call i64 r2, deep, 1
+  mvo o3, o1
+  mvo o4, o1
+  mv i64 r5, r0
+  call i64 r2, both, 3
+  ret i64 r2
 
-; Two that change places each round
-fn swapped(r0: i64) -> i64 {
-  reg r1, r2, r3: ref
-  reg r4, r5: i64
-  reg r6: bool
-  new r1, pair
-  new r2, pair
-  const r4, 1
-  set r4, r1, pair, 0
-  const r5, 2
-  set r5, r2, pair, 0
-  const r5, 0
-loop:
-  mov r3, r1
-  mov r1, r2
-  mov r2, r3
-  sub r0, r0, r4
-  ne r6, r0, r5
-  if r6, loop
-  get r4, r1, pair, 0
-  ret r4
-}
-
-fn both(r0: ref, r1: ref, r2: i64) -> i64 {
-  reg r3: i64
-  set r2, r0, pair, 0
-  const r3, 1
-  add r3, r3, r2
-  set r3, r1, pair, 0
-  get r3, r0, pair, 0
-  ret r3
-}
-
-; Two references to one object, of which the callee does not know that
-fn aliased(r0: i64) -> i64 {
-  reg r1: ref
-  reg r2: i64
-  new r1, pair
-  const r2, 9
-  call r2, deep, r1, r2
-  call r2, both, r1, r1, r0
-  ret r2
-}
-
-; What was stored before something is thrown is there where it is caught
-fn thrown(r0: i64) -> i64 {
-  reg r1, r2: i64
-  reg r3: ref
-  catch from, to, caught, r1
-  new r3, pair
-  const r2, 4
-  set r2, r3, pair, 0
-from:
+// What was stored before something is thrown is there where it is caught
+thrown:
+  li i64 r1, 0
+  catch .from, .to, .caught, r1
+  new o3, pair
+  li i64 r2, 4
+  set i64 r2, o3, pair.0
+.from:
   throw r0
-to:
-caught:
-  get r2, r3, pair, 0
-  add r1, r1, r2
-  ret r1
-}
+.to:
+.caught:
+  get i64 r2, o3, pair.0
+  add i64 r1, r1, r2
+  ret i64 r1
 
-; It is seen in some rounds only
-fn sometimes(r0: i64) -> i64 {
-  reg r1: ref
-  reg r2, r3, r4, r5: i64
-  reg r6: bool
-  new r1, pair
-  const r4, 1
-loop:
-  lt r6, r2, r0
-  ifnot r6, done
-  and r5, r2, r4
-  bits r6, r5
-  set r2, r1, pair, 0
-  ifnot r6, on
-  call r5, seen, r1
-on:
-  get r5, r1, pair, 0
-  add r3, r3, r5
-  add r2, r2, r4
-  jump loop
-done:
-  ret r3
-}
+// It is seen in some rounds only
+sometimes:
+  li i64 r2, 0
+  li i64 r3, 0
+  new o1, pair
+  li i64 r4, 1
+.loop:
+  br le i64 r0, r2, .done
+  and i64 r5, r2, r4
+  mv i64 r6, r5
+  set i64 r2, o1, pair.0
+  brf r6, .on
+  call i64 r5, seen, 1
+.on:
+  get i64 r5, o1, pair.0
+  add i64 r3, r3, r5
+  add i64 r2, r2, r4
+  j .loop
+.done:
+  ret i64 r3
 
-fn seen(r0: ref) -> i64 {
-  reg r1: i64
-  catch from, to, to, r1
-from:
-  get r1, r0, pair, 0
+seen:
+  catch .from, .to, .to, r1
+.from:
+  get i64 r1, o0, pair.0
   throw r1
-to:
-  ret r1
-}
+.to:
+  ret i64 r1

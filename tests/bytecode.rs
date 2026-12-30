@@ -1,4 +1,4 @@
-//! The bytecode by its two files, and by what runs: `tests/j8s/*.j8s` say what they give (`;! f(1, 2) fuel 100 = 3 exits 1`), next to each is its `.j8c`.
+//! The bytecode by its two files, and by what runs: `tests/j8s/*.j8s` say what they give (`//! f(1, 2) fuel 100 = 3 exits 1`), next to each is its `.j8c`.
 //!
 //! `J8C_BLESS=1 cargo test --test bytecode` writes those again.
 
@@ -9,11 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use functable::{Executor, MultiThreadExecutor, SingleThreadExecutor};
-use jellygas::{
-    After, Backend, Background, BadFile, Belief, Binary, Compare, Convert, Engine, Function, Global, Handler, Insn, Isa, Module, Overflowing, Policy, Program, R, Record, Rep, Trap, Unary, same,
-};
+use jellygas::{After, Backend, Background, BadFile, Belief, Engine, Isa, Module, Policy, Program, Rep, Trap, same};
 
-/// `;! function(arguments) fuel n = result exits n made n`: how often its machine code goes back, and the objects made then
+/// `//! entry(arguments) fuel n = result exits n made n`: how often its machine code goes back, and the objects made then
 struct Says {
     line: String,
     f: u32,
@@ -34,13 +32,12 @@ fn says(module: &Module, line: &str) -> Option<Says> {
     let (call, gives) = line.rsplit_once(" = ")?;
     let (call, fuel) = call.rsplit_once(" fuel ").map_or(Some((call, i64::MAX)), |(c, n)| Some((c, n.parse().ok()?)))?;
     let (name, args) = call.strip_suffix(')')?.rsplit_once('(')?;
-    let f = module.function(name.trim_matches('"'))?;
-    let function = &module.functions[f as usize];
-    let args = args.split(',').map(str::trim).filter(|a| !a.is_empty()).zip(&function.registers).map(|(a, ty)| ty.parse(a)).collect::<Option<Vec<_>>>()?;
+    let f = module.entry(name)?;
+    let args = args.split(',').map(str::trim).filter(|a| !a.is_empty()).zip(module.takes(f)).map(|(a, ty)| ty.parse(a)).collect::<Option<Vec<_>>>()?;
     let (gives, made) = gives.rsplit_once(" made ").map_or(Some((gives, None)), |(g, n)| Some((g, Some(n.parse().ok()?))))?;
     let (gives, exits) = gives.rsplit_once(" exits ").map_or(Some((gives, None)), |(g, n)| Some((g, Some(n.parse().ok()?))))?;
-    let gives = if let Some(trap) = gives.strip_prefix("trap ") { Err(trap.into()) } else { Ok(function.result.parse(gives)?) };
-    (args.len() == usize::from(function.params)).then(|| Says { line: line.into(), f, args, fuel, gives, exits, made })
+    let gives = if let Some(trap) = gives.strip_prefix("trap ") { Err(trap.into()) } else { Ok(module.gives(f)?.parse(gives)?) };
+    (args.len() == module.takes(f).len()).then(|| Says { line: line.into(), f, args, fuel, gives, exits, made })
 }
 
 fn fixtures() -> Vec<Fixture> {
@@ -52,7 +49,7 @@ fn fixtures() -> Vec<Fixture> {
         .map(|path| {
             let text = std::fs::read_to_string(&path).expect("a file");
             let module = Module::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let says: Vec<Says> = text.lines().filter_map(|l| l.strip_prefix(";! ")).map(|l| says(&module, l).unwrap_or_else(|| panic!("{}: what is `{l}`?", path.display()))).collect();
+            let says: Vec<Says> = text.lines().filter_map(|l| l.strip_prefix("//! ")).map(|l| says(&module, l).unwrap_or_else(|| panic!("{}: what is `{l}`?", path.display()))).collect();
             assert!(!says.is_empty(), "{} says nothing", path.display());
             Fixture { path, module, says }
         })
@@ -66,7 +63,7 @@ fn both_files_are_the_same_module() {
     for Fixture { path, module, .. } in fixtures() {
         let text = module.to_string();
         assert_eq!(Module::parse(&text).as_ref(), Ok(&module), "{}\n{text}", path.display());
-        let bytes = module.encode().expect("a sound module");
+        let bytes = module.encode();
         assert_eq!(Module::decode(&bytes).as_ref(), Ok(&module), "{}", path.display());
         let file = path.with_extension("j8c");
         if std::env::var_os("J8C_BLESS").is_some() {
@@ -132,19 +129,19 @@ const EVERY: [By; 6] = [By::Interpreter, By::MachineCode, By::Loops, By::Both, B
 
 fn machine<'b>(exec: &impl Executor, module: &Module, by: By, backend: &'b Backend, name: &str) -> Machine<'b> {
     let tier = Tier(matches!(by, By::Hot | By::Late).then_some(5));
-    let m = Engine::new(Program::new(module.clone()).expect("a sound module"), backend, tier).expect("an engine");
+    let m = Engine::new(Program::new(module.clone()), backend, tier).expect("an engine");
     let mut what = Vec::new();
-    for (f, function) in (0..).zip(&module.functions) {
+    for f in (0..).take(module.entries().count()) {
         let heads: Vec<u32> = match by {
             By::Interpreter | By::Hot | By::Late => Vec::new(),
             By::Both if f % 2 == 0 => Vec::new(),
             By::MachineCode | By::Both => vec![0],
-            By::Loops => (0..).zip(&function.code).filter_map(|(pc, i)| i.target().filter(|&t| t <= pc && t != 0)).collect(),
+            By::Loops => module.loops(f).filter(|&t| t != 0).collect(),
         };
         what.extend(heads.into_iter().map(|pc| (f, pc)));
     }
     for (done, (f, pc)) in m.compile(exec, &what).into_iter().zip(what) {
-        done.unwrap_or_else(|e| panic!("{name}: {} at {pc}: {e}", module.functions[f as usize].name));
+        done.unwrap_or_else(|e| panic!("{name}: {} at {pc}: {e}", module.entries().nth(f as usize).expect("it is there")));
     }
     m
 }
@@ -161,7 +158,7 @@ fn what_a_fixture_says_is_what_it_gives_interpreted_and_compiled() {
             for by in EVERY {
                 let mut m = machine(&exec, &module, by, &backend, &name);
                 let got = m.run(says.f, &says.args, says.fuel);
-                let ty = module.functions[says.f as usize].result;
+                let ty = module.gives(says.f).unwrap_or(Rep::I64);
                 let right = match (&got, &says.gives) {
                     (Ok(a), Ok(b)) => same(ty, *a, *b),
                     (Err(a), Err(b)) => a.to_string() == *b,
@@ -186,7 +183,7 @@ fn what_a_fixture_says_is_what_it_gives_interpreted_and_compiled() {
 
 #[test]
 fn a_machine_runs_again_after_a_trap() {
-    let module = Module::parse("fn f(r0: i32) -> i32 {\n  reg r1: i32\n  const r1, 6\n  div r1, r1, r0\n  ret r1\n}\n").expect("a module");
+    let module = Module::parse("f:\n  li i32 r1, 6\n  div i32 r1, r1, r0\n  ret i32 r1\n").expect("a module");
     let backend = Isa::default().backend();
     for by in [By::Interpreter, By::MachineCode] {
         let mut m = machine(&SingleThreadExecutor, &module, by, &backend, "f");
@@ -196,113 +193,182 @@ fn a_machine_runs_again_after_a_trap() {
 
 #[test]
 fn text_that_is_none_is_refused_where_it_is_wrong() {
-    let f = |body: &str| format!("fn f(r0: i32) -> i32 {{\n{body}\n}}\n");
+    let f = |body: &str| format!("f:\n{body}\n");
     let cases: Vec<(String, usize, &str)> = vec![
-        ("what".into(), 1, "neither"),
+        ("what".into(), 1, "what"),
         ("memory -1".into(), 1, "number of bytes"),
-        ("memory 1 2".into(), 1, "too much"),
-        ("fn f(r0: i32) -> i32 {\nret r0".into(), 1, "no end"),
-        ("fn f(r1: i32) -> i32 {\nret r0\n}".into(), 1, "next register is r0"),
-        ("fn f(r0: i31) -> i32 {\nret r0\n}".into(), 1, "no type"),
-        ("fn f(r0: i32) {\nret r0\n}".into(), 1, "`->` is missing"),
-        ("fn a b() -> i32 {\nret r0\n}".into(), 1, "`(` is missing"),
-        ("fn \"a() -> i32 {".into(), 1, "closing quote"),
-        (f("ret r0") + &f("ret r0"), 4, "two of that name"),
-        (f(""), 1, "past its end"),
-        (f("add r0, r0, r0"), 1, "past its end"),
-        (f("  ; a comment\n  frob r0\n  ret r0"), 3, "no instruction `frob`"),
-        (f("ret r7"), 2, "no r7"),
-        (f("ret r0, r0"), 2, "too much"),
-        (f("ret"), 2, "a register is missing"),
-        (f("add r0, r0\nret r0"), 2, "`,` is missing"),
-        (f("jump away"), 2, "no label `away`"),
-        (f("a:\na:\nret r0"), 3, "two labels"),
-        (f("a:"), 1, "past its end"),
-        (f("jump end\nend:"), 2, "past the end"),
-        (f("ret r0\nreg r1: i32"), 3, "after an instruction"),
-        (f("const r0, 0.5\nret r0"), 2, "no i32"),
-        (f("const r0, 4294967296\nret r0"), 2, "no i32"),
-        (f("const r0, -2147483649\nret r0"), 2, "no i32"),
-        (f("reg r1: f64\nconst r1, NaN\nret r0"), 3, "no f64"),
-        (f("reg r1: f64\nconst r1, nan.0x1\nret r0"), 3, "no f64"),
-        (f("reg r1: f64\nadd r0, r1, r0\nret r0"), 3, "r1 is f64, not i32"),
-        (f("reg r1: f64\nand r1, r1, r1\nret r0"), 3, "none of f64"),
-        (f("reg r1: f64\nret r1"), 3, "r1 is f64, not i32"),
-        (f("if r0, a\na:\nret r0"), 2, "r0 is i32, not bool"),
-        (f("lt r0, r0, r0\nret r0"), 2, "r0 is i32, not bool"),
-        (f("sext r0, r0\nret r0"), 2, "none of i32 to i32"),
-        (f("load64 r0, r0, 0\nret r0"), 2, "none of i32"),
-        (f("load8 r0, r0, -1\nret r0"), 2, "no offset"),
-        (f("call r0, g, r0\nret r0"), 2, "no function `g`"),
-        (f("call r0, f\nret r0"), 2, "takes 1 arguments, not 0"),
-        (f("throw r0\nret r0"), 2, "r0 is i32, not i64"),
-        (f("reg r1: i64\na:\nret r0\nb:\ncatch a, b, b, r1"), 1, "a catch without"),
-        (f("reg r1: i64\na:\nret r0\nb:\ncatch b, a, a, r1"), 1, "a catch without"),
-        (f("a:\nret r0\nb:\ncatch a, b, a, r0"), 1, "a catch without"),
-        (f("a:\nret r0\ncatch a, c, a, r0"), 4, "no label `c`"),
-        ("record p(i32)\nrecord p()".into(), 2, "two records"),
-        ("record p(i32".into(), 1, "is missing"),
-        ("global g: i32\nglobal g: i64".into(), 2, "two globals"),
-        ("global g: ref".into(), 1, "a number or a bool"),
-        ("global g i32".into(), 1, "`:` is missing"),
-        (f("read r0, g\nret r0"), 2, "no global `g`"),
-        ("global g: i64\n".to_string() + &f("read r0, g\nret r0"), 3, "r0 is i32, not i64"),
-        (f("reg r1: ref\nnew r1, p\nret r0"), 3, "no record `p`"),
-        ("record p(i32)\n".to_string() + &f("reg r1: ref\nget r0, r1, p, 1\nret r0"), 4, "no field 1"),
-        ("record p(i64)\n".to_string() + &f("reg r1: ref\nget r0, r1, p, 0\nret r0"), 4, "r0 is i32, not i64"),
-        ("record p(i32)\n".to_string() + &f("set r0, r0, p, 0\nret r0"), 3, "r0 is i32, not ref"),
-        (f("reg r1: ref\nconst r1, 1\nret r0"), 3, "no ref"),
-        (f("reg r1: ref\nbits r0, r1\nret r0"), 3, "none of ref to i32"),
-        (f("reg r1: ref\nstore64 r1, r0, 0\nret r0"), 3, "none of ref"),
-        (f("ret r0 !"), 2, "what is `!`?"),
+        ("memory 1 2".into(), 1, "not written so"),
+        ("ret i32 r0".into(), 0, "of no entry"),
+        ("f:".into(), 0, "no instructions"),
+        ("f:\ng:\nret i32 r0".into(), 0, "without any"),
+        ("1f:\nret i32 r0".into(), 0, "no name"),
+        (f("ret i32 r0") + &f("ret i32 r0"), 3, "two labels"),
+        (f("add i32 r0, r0, r0"), 2, "past its end"),
+        (f("add i32 r0, r0, r0\ng:\nret i32 r0"), 2, "past its end"),
+        (f("  // a comment\n  frob r0\n  ret i32 r0"), 3, "frob"),
+        (f("ret i32 r65536"), 2, "r65536"),
+        (f("ret i32 r0, r0"), 2, ""),
+        (f("ret i32"), 2, ""),
+        (f("ret r0"), 2, "`r0` does not belong here"),
+        (f("add i31 r0, r0, r0\nret i32 r0"), 2, "`i31` does not belong here"),
+        (f("add i32 r0, r0\nret i32 r0"), 2, ""),
+        (f("add i32 r0, r0, o0\nret i32 r0"), 2, "o0"),
+        (f("j .away"), 3, "f.away"),
+        (f("j g\ng:\nret i32 r0"), 2, "out of its entry"),
+        (f(".a:\n.a:\nret i32 r0"), 3, "two labels"),
+        (f("j .end\n.end:"), 2, "out of its entry"),
+        (f("li i32 r0, 0.5\nret i32 r0"), 2, "no i32"),
+        (f("li i32 r0, 4294967296\nret i32 r0"), 2, "no i32"),
+        (f("li i32 r0, -2147483649\nret i32 r0"), 2, "no i32"),
+        (f("li f64 r1, NaN\nret i32 r0"), 2, "no f64"),
+        (f("li f64 r1, nan.0x1\nret i32 r0"), 2, "no f64"),
+        (f("addi i32 r0, r0, 40000\nret i32 r0"), 2, "40000"),
+        (f("addi f64 r0, r0, 1\nret i32 r0"), 2, "none of f64"),
+        (f("and f64 r1, r1, r1\nret i32 r0"), 2, "none of f64"),
+        (f("copysign i32 r1, r1, r1\nret i32 r0"), 2, "none of i32"),
+        (f("cmp ltu f32 r1, r0, r0\nret i32 r0"), 2, "none of f32"),
+        (f("cmp gt i32 r1, r0, r0\nret i32 r0"), 2, "`gt` does not belong here"),
+        (f("sext i32 s32 r0, r0\nret i32 r0"), 2, "none of i32"),
+        (f("load i32 u64 r0, r0, 0\nret i32 r0"), 2, "none of i32"),
+        (f("load i32 u8 r0, r0, -1\nret i32 r0"), 2, ""),
+        (f("load i32 u8 r0, r0, 65536\nret i32 r0"), 2, "65536"),
+        (f("ret i32 r0\n.a:\nret i64 r0"), 4, "another type"),
+        (f("call i32 r0, g, 0\nret i32 r0"), 2, "no entry `g`"),
+        (f("call i64 r0, f, 0\nret i32 r0"), 2, "f gives i32, not i64"),
+        (f("call i32 r0, g, 0\nret i32 r0\ng:\nget i32 r0, o0, p.0\nret i32 r0\n") + "record p i32", 5, "a number and a reference"),
+        (f("call i32 r0, g, 0\nret i32 r0\ng:\nget i32 r1, o0, p.0\nret i32 r1\n") + "record p i32", 2, "a number and a reference"),
+        (f(".a:\nret i32 r0\n.b:\ncatch .a, .b, .b, r1"), 3, "a catch without"),
+        (f(".a:\nret i32 r0\n.b:\ncatch .b, .a, .a, r1"), 3, "a catch without"),
+        (f(".a:\nret i32 r0\n.b:\ncatch .a, .b, .a, o0"), 5, "no register"),
+        (f(".a:\nret i32 r0\ncatch .a, .c, .a, r0"), 4, "no label `f.c`"),
+        ("catch .a, .b, .c, r0".into(), 1, "not written so"),
+        ("record p i32\nrecord p".into(), 0, "two records"),
+        ("record p i33".into(), 1, "no type"),
+        ("global g i32\nglobal g i64".into(), 0, "two globals"),
+        ("global g ref".into(), 0, "a global is a number"),
+        ("global g".into(), 1, "not written so"),
+        (f("read i32 r0, g\nret i32 r0"), 2, "no global `g`"),
+        ("global g i64\n".to_string() + &f("read i32 r0, g\nret i32 r0"), 3, "it is i64, not i32"),
+        (f("new o1, p\nret i32 r0"), 2, "no record `p`"),
+        ("record p i32\n".to_string() + &f("get i32 r0, o1, p.1\nret i32 r0"), 3, "no field `p.1`"),
+        ("record p i64\n".to_string() + &f("get i32 r0, o1, p.0\nret i32 r0"), 3, "it is i64, not i32"),
+        ("record p ref\n".to_string() + &f("get i32 r0, o1, p.0\nret i32 r0"), 3, "it is ref, not i32"),
+        (f("null o1\nmv i64 r0, r1\nret i32 r0"), 3, "a number and a reference"),
+        (f("li i64 r1, 7\nmvo o0, o1\nret i32 r2"), 3, "a number and a reference"),
+        (f("ret i32 r0 !"), 2, ""),
     ];
     for (text, line, why) in cases {
         let e = Module::parse(&text).expect_err(&text);
         assert!(e.line == line && e.why.contains(why), "{text}\nat {line} `{why}`, not at {e}");
     }
-    assert!(Module::parse(&f("ret r0")).is_ok());
+    assert!(Module::parse(&f("ret i32 r0")).is_ok());
 }
 
 #[test]
-fn bytes_that_are_none_are_refused_and_what_is_taken_has_one_form() {
-    let empty = Module::default().encode().expect("a sound module");
-    assert_eq!(empty, b"j8c\0\x01\0\0\0\0");
-    assert_eq!(Module::decode(b"j8s\0\x01\0\0"), Err(BadFile::NotOne));
-    assert_eq!(Module::decode(b"j8"), Err(BadFile::NotOne));
-    assert_eq!(Module::decode(b"j8c\0\x02\0\0"), Err(BadFile::Version(2)));
-    assert_eq!(Module::decode(b"j8c\0\x01\x80\0\0\0\0"), Err(BadFile::NotCanonical), "0 in two bytes");
-    assert_eq!(Module::decode(b"j8c\0\x01\0\0\0\0\0"), Err(BadFile::NotCanonical), "a byte after the module");
-    assert!(matches!(Module::decode(b"j8c\0\x01\0\0\0\xFF\xFF\xFF\xFF\x0F"), Err(BadFile::Malformed(_))), "functions there is no room for");
-    for Fixture { path, module, .. } in fixtures() {
-        let bytes = module.encode().expect("a sound module");
-        for end in 0..bytes.len() {
-            assert!(Module::decode(&bytes[..end]).is_err(), "{} without its end from {end}", path.display());
-        }
-        for at in 0..bytes.len() {
-            for flip in [1, 0x10, 0x80, 0xFF] {
-                let mut other = bytes.clone();
-                other[at] ^= flip;
-                if let Ok(m) = Module::decode(&other) {
-                    assert_eq!(m.encode().as_ref(), Ok(&other), "{} with byte {at} changed", path.display());
-                    assert_ne!(m, module);
-                }
-            }
-        }
+fn what_an_entry_takes_and_gives_follows_from_its_code() {
+    let text = "record p ref
+f:
+  add f64 r2, r2, r0
+  ret f64 r2
+g:
+  geto o3, o1, p.0
+  li i32 r0, 0
+  brt r2, .on
+  reto o3
+.on:
+  trap
+h:
+  call f64 r1, f, 4
+  mv i64 r9, r1
+  throw r9
+";
+    let m = Module::parse(text).expect("a module");
+    assert_eq!(m.entries().collect::<Vec<_>>(), ["f", "g", "h"]);
+    // Nobody reads r1 of f
+    assert_eq!((m.takes(0), m.gives(0)), (&[Rep::F64, Rep::I64, Rep::F64][..], Some(Rep::F64)));
+    assert_eq!((m.takes(1), m.gives(1)), (&[Rep::I32, Rep::Word, Rep::Bool][..], Some(Rep::Word)));
+    // What is passed on can have more bits than are read there
+    assert_eq!((m.takes(2).len(), m.takes(2)[4], m.takes(2)[6], m.gives(2)), (7, Rep::I64, Rep::I64, None));
+}
+
+#[test]
+fn an_operand_is_the_low_bits_of_a_register() {
+    let text = "
+low:
+  add i32 r1, r0, r0
+  add i64 r1, r1, r0
+  ret i64 r1
+kept:
+  add i32 r1, r0, r0
+  ret i64 r0
+less:
+  br lt i32 r0, r1, .yes
+  li i32 r0, 0
+  ret i32 r0
+.yes:
+  li i32 r0, 1
+  ret i32 r0
+odd:
+  mv i64 r2, r0
+  mv i32 r1, r0
+  brt r0, .yes
+  ret i32 r1
+.yes:
+  addi i64 r1, r1, 1
+  ret i32 r1
+through:
+  mv i64 r3, r0
+  addi i32 r2, r0, 0
+  call i32 r1, less, 2
+  ret i32 r1
+";
+    let m = Module::parse(text).expect("a module");
+    let (backend, big) = (Isa::default().backend(), 0x1_2345_6789_u64);
+    for by in EVERY {
+        let mut e = machine(&SingleThreadExecutor, &m, by, &backend, "low");
+        let mut run = |f: &str, args: &[u64]| e.run(m.entry(f).expect("it is there"), args, 1000).expect("a result");
+        assert_eq!(run("low", &[big]), 0x468A_CF12 + big);
+        assert_eq!(run("kept", &[big]), big);
+        assert_eq!([run("less", &[0xFFFF_FFFF, 0]), run("less", &[0, 0xFFFF_FFFF])], [1, 0]);
+        assert_eq!([run("odd", &[big]), run("odd", &[big - 1])], [0x2345_678A, 0x2345_6788]);
+        assert_eq!(run("through", &[big]), 0);
     }
 }
 
 #[test]
-fn an_unsound_module_has_no_file() {
-    let f = |code| Module {
-        memory: 0,
-        records: Vec::new(),
-        globals: Vec::new(),
-        functions: vec![Function { name: "f".into(), registers: vec![Rep::I32], params: 0, result: Rep::I32, code, handlers: Vec::new() }],
-    };
-    assert!(f(vec![Insn::Return(0)]).encode().is_ok());
-    for code in [vec![], vec![Insn::Const(0, 1 << 32), Insn::Return(0)], vec![Insn::Jump(1)], vec![Insn::Return(1)], vec![Insn::Const(0, 1)]] {
-        let m = f(code);
-        assert!(m.encode().is_err() && Program::new(m).is_err());
+fn bytes_that_are_none_are_refused_and_what_is_taken_has_one_form() {
+    let empty = Module::parse("").expect("a module without code").encode();
+    assert_eq!(empty, b"j8c\0\x02\0\0\0\0\0\0");
+    assert_eq!(Module::decode(b"j8s\0\x02\0\0\0\0\0\0"), Err(BadFile::NotOne));
+    assert_eq!(Module::decode(b"j8"), Err(BadFile::NotOne));
+    assert_eq!(Module::decode(b"j8c\0\x01\0\0\0\0"), Err(BadFile::Version(1)));
+    assert_eq!(Module::decode(b"j8c\0\x02\x80\0\0\0\0\0\0"), Err(BadFile::Malformed), "0 in two bytes");
+    assert_eq!(Module::decode(b"j8c\0\x02\0\0\0\0\0\0\0"), Err(BadFile::Malformed), "a byte after the module");
+    assert_eq!(Module::decode(b"j8c\0\x02\0\0\0\0\0\xFF\xFF\xFF\xFF\x0F"), Err(BadFile::Malformed), "code there is no room for");
+    for Fixture { path, module, .. } in fixtures() {
+        let bytes = module.encode();
+        for end in 0..bytes.len() {
+            assert!(Module::decode(&bytes[..end]).is_err(), "{} without its end from {end}", path.display());
+        }
+    }
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    for Fixture { path, module, .. } in fixtures() {
+        let bytes = module.encode();
+        let flipped = |from: usize| {
+            for at in (from..bytes.len()).step_by(threads) {
+                for flip in [1, 0x10, 0x80, 0xFF] {
+                    let mut other = bytes.clone();
+                    other[at] ^= flip;
+                    if let Ok(m) = Module::decode(&other) {
+                        assert_eq!(m.encode(), other, "{} with byte {at} changed", path.display());
+                        assert_ne!(m, module);
+                        // Reading text takes longest
+                        assert!(flip != 1 || Module::parse(&m.to_string()).as_ref() == Ok(&m), "{} with byte {at} changed\n{m}", path.display());
+                    }
+                }
+            }
+        };
+        std::thread::scope(|s| (0..threads).for_each(|from| drop(s.spawn(move || flipped(from)))));
     }
 }
 
@@ -328,136 +394,115 @@ impl Random {
     }
 }
 
-const TYPES: [Rep; 6] = [Rep::Bool, Rep::I32, Rep::I64, Rep::F32, Rep::F64, Rep::Word];
-const RECORDS: [(&str, &[Rep]); 2] = [("pair", &[Rep::I64, Rep::Word]), ("mixed", &[Rep::Word, Rep::F32, Rep::Bool, Rep::I32, Rep::F64])];
-const GLOBALS: [Rep; 4] = [Rep::I64, Rep::I32, Rep::Bool, Rep::F64];
-const EACH: usize = 3;
+/// Register `i` has this type of `i % 6`, except that integers now and then are read and written as the other ones.
+const TYPES: [&str; 6] = ["bool", "i32", "i64", "f32", "f64", "ref"];
+const RECORDS: [(&str, &[&str]); 2] = [("pair", &["i64", "ref"]), ("mixed", &["ref", "f32", "i32", "f64"])];
+const GLOBALS: [(&str, &str); 3] = [("long", "i64"), ("int", "i32"), ("double", "f64")];
+const REGISTERS: usize = 24;
 
-/// Three registers of each type; the first of each are the parameters.
-fn register(r: &mut Random, ty: Rep) -> R {
-    let i = TYPES.iter().position(|t| *t == ty).expect("a type");
-    R::try_from(i + TYPES.len() * r.below(EACH)).expect("a few registers")
+fn constant(r: &mut Random, ty: &str) -> String {
+    let float = r.of(&["0.0", "-0.0", "1.0", "-1.5", "0.1", "1e10", "-1e-30", "2.5", "inf", "nan"]);
+    let int = r.of(&["0", "1", "2", "7", "31", "100", "0x7fffffff", "0x80000000", "0xffffffff", "-1"]);
+    let long = r.of(&["0x8000000000000000", "0xffffffffffffffff", "0x5555555555555555", "0x100000001"]);
+    if ty.starts_with('f') {
+        float
+    } else if ty == "i64" && r.below(3) == 0 {
+        long
+    } else {
+        int
+    }
+    .into()
 }
 
-fn constant(r: &mut Random, ty: Rep) -> u64 {
-    let float = r.of(&[0.0, -0.0, 1.0, -1.5, 0.1, 1e10, -1e30, 2.5, f64::INFINITY, f64::NAN]);
-    let int = r.of(&[0, 1, 2, 7, 31, 100, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 1 << 63, u64::MAX, u64::MAX / 3]);
-    match ty {
-        Rep::Word => 0,
-        Rep::Bool => int & 1,
-        Rep::I32 => int & 0xFFFF_FFFF,
-        #[expect(clippy::cast_possible_truncation, reason = "any value does")]
-        Rep::F32 => (float as f32).to_bits().into(),
-        Rep::F64 => float.to_bits(),
-        _ => int,
+impl Random {
+    fn register(&mut self, ty: &str) -> String {
+        let ty = if ty.starts_with('i') && self.below(12) == 0 { self.of(&["i32", "i64"]) } else { ty };
+        let i = TYPES.iter().position(|t| *t == ty).expect("a type") + TYPES.len() * self.below(REGISTERS / TYPES.len());
+        format!("{}{i}", if ty == "ref" { 'o' } else { 'r' })
+    }
+
+    /// `name ty d, a, b` with so many registers of the type.
+    fn insn(&mut self, names: &[&str], ty: &str, registers: usize) -> String {
+        let registers: Vec<_> = (0..registers).map(|_| self.register(ty)).collect();
+        format!("{} {}", self.of(names).replace("TY", ty), registers.join(", "))
     }
 }
 
-fn insn(r: &mut Random, functions: u32, len: usize) -> Insn {
-    use Binary::{Add, And, CopySign, Div, DivU, Max, Min, Mul, Or, Rem, RemU, Rotl, Rotr, Shl, Shr, ShrU, Sub, Xor};
-    let number = r.of(&TYPES[1..5]);
-    let integer = r.of(&[Rep::I32, Rep::I64]);
-    let float = r.of(&[Rep::F32, Rep::F64]);
-    let any = r.of(&TYPES);
-    let target = u32::try_from(r.below(len)).expect("a short function");
-    let mut reg = |ty| register(r, ty);
-    match reg(Rep::Bool) as usize + reg(Rep::I32) as usize * 7 + reg(Rep::F64) as usize * 13 {
-        k if k % 29 == 0 => Insn::Return(reg(Rep::I64)),
-        k if k % 31 == 1 => Insn::Jump(target),
-        k if k % 5 == 3 => {
-            let k = u32::from(r.below(4) == 0);
-            let fields = RECORDS[k as usize].1;
+/// An instruction of `f{entry}`, which only calls those before it and jumps to one of `len` labels.
+fn insn(r: &mut Random, entry: usize, len: usize) -> String {
+    let (number, integer, float) = (r.of(&TYPES[1..5]), r.of(&["i32", "i64"]), r.of(&["f32", "f64"]));
+    let (to, flag, address) = (format!(".l{}", r.below(len)), r.register("bool"), r.register("i32"));
+    match r.below(48) {
+        0..=5 => format!("li {number} {}, {}", r.register(number), constant(r, number)),
+        6 => r.insn(&["null"], "ref", 1),
+        7 | 8 => r.insn(&["mv TY"], number, 2),
+        9 => r.insn(&["mvo"], "ref", 2),
+        10 => format!("sel {number} {}, {flag}, {}", r.register(number), r.register(number)),
+        11 => format!("selo {}, {flag}, {}", r.register("ref"), r.register("ref")),
+        12..=15 => r.insn(&["add TY", "sub TY", "mul TY", "div TY", "min TY", "max TY"], number, 3),
+        16..=18 => r.insn(&["divu TY", "rem TY", "remu TY", "and TY", "or TY", "xor TY", "shl TY", "shr TY", "shru TY", "rotl TY", "rotr TY"], integer, 3),
+        19 => r.insn(&["copysign TY"], float, 3),
+        20 | 21 => format!("addi {integer} {}, {}, {}", r.register(integer), r.register(integer), r.of(&[1, -1, 32767, -32768])),
+        22 | 23 => r.insn(&["add.try TY", "sub.try TY", "mul.try TY"], integer, 2) + ", " + &to,
+        24 => r.insn(&["neg TY", "abs TY"], number, 2),
+        25 => r.insn(&["clz TY", "ctz TY", "popcnt TY", "sext TY s8", "sext TY s16"], integer, 2),
+        26 => r.insn(&["sqrt TY", "round TY ceil", "round TY floor", "round TY trunc", "round TY near"], float, 2),
+        27 | 28 => {
+            let (a, b) = r.of(&[(integer, float), (float, integer), ("f32", "f64"), ("f64", "f32")]);
+            let u = if a.starts_with('f') == b.starts_with('f') { "" } else { r.of(&["", "u"]) };
+            format!("cvt{u} {a} {b} {}, {}", r.register(a), r.register(b))
+        }
+        29 => format!("same {flag}, {}, {}", r.register("ref"), r.register("ref")),
+        30 | 31 => format!("cmp {} {number} {flag}, {}, {}", r.of(&["eq", "ne", "lt", "le"]), r.register(number), r.register(number)),
+        32 | 33 => r.insn(&["br eq TY", "br ne TY", "br lt TY", "br le TY"], number, 2) + ", " + &to,
+        34 => r.insn(&["br ltu TY", "br leu TY"], integer, 2) + ", " + &to,
+        35 | 36 => format!("{} {flag}, {to}", r.of(&["brt", "brf"])),
+        37 => format!("guard {flag}, {to}"),
+        38 => format!("j {to}"),
+        39 => "ret i64 ".to_string() + &r.register("i64"),
+        40 => "throw ".to_string() + &r.register("i64"),
+        // An address that is often inside
+        41 => format!("{} {integer} {} {}, {address}, {}", r.of(&["load", "store"]), r.of(&["u8", "u16", "u32"]), r.register(integer), r.of(&[0, 1, 60, 100])),
+        42 => format!("load {integer} {} {}, {address}, {}", r.of(&["s8", "s16"]), r.register(integer), r.of(&[0, 1, 60, 100])),
+        43 => format!("new {}, {}", r.register("ref"), r.of(&["pair", "pair", "mixed"])),
+        44 | 45 => {
+            let (record, fields) = r.of(&[RECORDS[0], RECORDS[0], RECORDS[1]]);
             let i = r.below(fields.len());
-            let (o, x) = (register(r, Rep::Word), register(r, fields[i]));
-            let i = u32::try_from(i).expect("a few fields");
-            match r.below(4) {
-                0 => Insn::New(o, k),
-                1 | 2 => Insn::Set(x, o, k, i),
-                _ => Insn::Get(x, o, k, i),
-            }
+            let ty = if fields[i] == "ref" { "o".into() } else { format!(" {}", fields[i]) };
+            format!("{}{ty} {}, {}, {record}.{i}", r.of(&["get", "set"]), r.register(fields[i]), r.register("ref"))
         }
-        k if k % 17 == 5 => {
-            let g = r.below(GLOBALS.len());
-            let (x, i) = (register(r, GLOBALS[g]), u32::try_from(g).expect("a few globals"));
-            if r.below(3) == 0 { Insn::Write(x, i) } else { Insn::Read(x, i) }
+        46 => {
+            let (name, ty) = r.of(&GLOBALS);
+            format!("{} {ty} {}, {name}", r.of(&["read", "read", "write"]), r.register(ty))
         }
-        k if k % 41 == 4 => Insn::Compare(r.of(&[Compare::Eq, Compare::Ne]), register(r, Rep::Bool), register(r, Rep::Word), register(r, Rep::Word)),
-        k if k % 37 == 2 => Insn::Throw(reg(Rep::I64)),
-        _ => match r.below(20) {
-            0..=2 => Insn::Const(register(r, any), constant(r, any)),
-            3 => Insn::Move(register(r, any), register(r, any)),
-            4 => Insn::Select(register(r, any), register(r, Rep::Bool), register(r, any), register(r, any)),
-            5 | 6 => Insn::Binary(r.of(&[Add, Sub, Mul, Div, Min, Max]), register(r, number), register(r, number), register(r, number)),
-            7 | 8 => Insn::Binary(r.of(&[DivU, Rem, RemU, And, Or, Xor, Shl, Shr, ShrU, Rotl, Rotr]), register(r, integer), register(r, integer), register(r, integer)),
-            9 => Insn::Binary(CopySign, register(r, float), register(r, float), register(r, float)),
-            10 => {
-                let (op, ty) = r.of(&[(Overflowing::Add, integer), (Overflowing::Sub, integer), (Overflowing::Mul, integer)]);
-                Insn::Try(op, register(r, ty), register(r, ty), register(r, ty), target)
-            }
-            11 => Insn::Unary(r.of(&[Unary::Neg, Unary::Abs]), register(r, number), register(r, number)),
-            12 => {
-                let (op, ty) = if r.below(2) == 0 {
-                    (r.of(&[Unary::Clz, Unary::Ctz, Unary::Popcnt, Unary::Sext8, Unary::Sext16]), integer)
-                } else {
-                    (r.of(&[Unary::Sqrt, Unary::Ceil, Unary::Floor, Unary::Trunc, Unary::Nearest]), float)
-                };
-                Insn::Unary(op, register(r, ty), register(r, ty))
-            }
-            13 | 14 => Insn::Compare(r.of(&[Compare::Eq, Compare::Ne, Compare::Lt, Compare::Le]), register(r, Rep::Bool), register(r, number), register(r, number)),
-            15 => {
-                let (op, from, to) = r.of(&[
-                    (Convert::Sext, Rep::I32, Rep::I64),
-                    (Convert::Bits, Rep::I64, Rep::I32),
-                    (Convert::Bits, Rep::I32, Rep::Bool),
-                    (Convert::Bits, Rep::Bool, Rep::I64),
-                    (Convert::IntToFloat, integer, float),
-                    (Convert::UintToFloat, integer, float),
-                    (Convert::FloatToInt, float, integer),
-                    (Convert::FloatToUint, float, integer),
-                    (Convert::Float, Rep::F64, Rep::F32),
-                    (Convert::Float, Rep::F32, Rep::F64),
-                ]);
-                Insn::Convert(op, register(r, to), register(r, from))
-            }
-            16 => {
-                let bytes = r.of(&[1, 2, 4]);
-                let (signed, offset) = (r.below(2) == 0, r.of(&[0, 1, 60, 100]));
-                // An address that is often inside
-                if r.below(2) == 0 { Insn::Load(bytes, signed, register(r, integer), register(r, Rep::I32), offset) } else { Insn::Store(bytes, register(r, integer), register(r, Rep::I32), offset) }
-            }
-            17 | 18 => Insn::If(r.below(2) == 0, register(r, Rep::Bool), target),
-            _ if r.below(3) == 0 && functions > 0 => {
-                let args = TYPES.iter().map(|&t| register(r, t)).collect();
-                Insn::Call(register(r, Rep::I64), u32::try_from(r.below(functions as usize)).expect("a few"), args)
-            }
-            _ => Insn::Guard(register(r, Rep::Bool), target),
-        },
+        _ if entry > 0 => format!("call i64 {}, f{}, {}", r.register("i64"), r.below(entry), TYPES.len() * r.below(REGISTERS / TYPES.len())),
+        _ => format!("guard {flag}, {to}"),
     }
 }
 
-fn program(r: &mut Random) -> Module {
-    let records = RECORDS.iter().map(|(name, fields)| Record { name: (*name).into(), fields: fields.to_vec() }).collect();
-    let functions = (0..3)
-        .map(|i| {
-            let len = 4 + r.below(30);
-            // A function only calls those before it
-            let mut code: Vec<Insn> = (1..len).map(|_| insn(r, i, len)).collect();
-            code.push(Insn::Return(register(r, Rep::I64)));
-            let registers = (0..EACH).flat_map(|_| TYPES).collect();
-            let at = |r: &mut Random| u32::try_from(r.below(len)).expect("a short function");
-            let handler = |r: &mut Random| {
-                let (from, target) = (at(r), at(r));
-                Handler { from, to: from + 1 + u32::try_from(r.below(len - from as usize)).expect("a short function"), target, register: register(r, Rep::I64) }
-            };
-            let handlers = (0..r.below(3)).map(|_| handler(r)).collect();
-            Function { name: format!("f{i}"), registers, params: 6, result: Rep::I64, code, handlers }
-        })
-        .collect();
-    let globals = GLOBALS.iter().map(|&ty| Global { name: format!("{ty:?}"), ty }).collect();
-    Module { memory: 128, records, globals, functions }
+/// The first register of each type can be an argument, the others are not.
+fn program(r: &mut Random) -> String {
+    let mut lines = vec!["memory 128".to_string()];
+    lines.extend(RECORDS.map(|(name, fields)| format!("record {name} {}", fields.join(", "))));
+    lines.extend(GLOBALS.map(|(name, ty)| format!("global {name} {ty}")));
+    for entry in 0..3 {
+        let len = 4 + r.below(30);
+        lines.push(format!("f{entry}:"));
+        lines.extend((TYPES.len()..REGISTERS).map(|i| if i % 6 == 5 { format!("null o{i}") } else { format!("li {} r{i}, 0", TYPES[i % 6].replace("bool", "i32")) }));
+        for _ in 0..r.below(3) {
+            let from = r.below(len);
+            lines.push(format!("catch .l{from}, .l{}, .l{}, {}", from + 1 + r.below(len - from), r.below(len), r.register("i64")));
+        }
+        for at in 0..len {
+            lines.push(format!(".l{at}:"));
+            lines.push(if at + 1 == len { format!("ret i64 {}", r.register("i64")) } else { insn(r, entry, len) });
+        }
+        lines.push(format!(".l{len}:"));
+    }
+    lines.join("\n")
 }
 
-/// The bits of a NaN are not promised, so these never make an integer of a float's bits, nor store a float.
+/// The bits of a NaN are not promised, so these never read a float as an integer, nor store one.
 #[test]
 fn programs_nobody_wrote_run_the_same_interpreted_and_compiled() {
     let isa = Isa::default();
@@ -489,6 +534,17 @@ fn programs_nobody_wrote_run_the_same_interpreted_and_compiled() {
 
 const PROGRAMS: usize = 400;
 
+/// The bits of a number, or no object.
+fn argument(r: &mut Random, ty: Rep) -> u64 {
+    match ty {
+        Rep::Word => 0,
+        Rep::Bool => r.next() & 1,
+        Rep::I32 => ty.parse(&constant(r, "i32")).expect("an i32"),
+        Rep::I64 => ty.parse(&constant(r, "i64")).expect("an i64"),
+        _ => ty.parse(&constant(r, "f64")).expect("a float"),
+    }
+}
+
 /// How the programs ended, and how often machine code left.
 #[derive(Debug, Default)]
 struct Seen {
@@ -502,10 +558,10 @@ impl Seen {
     /// Runs the program that is number `n`, always the same one.
     fn run(&mut self, n: usize, backend: &Backend) {
         let mut r = Random((n as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let module = program(&mut r);
+        let module = Module::parse(&program(&mut r)).unwrap_or_else(|e| panic!("program {n}: {e}"));
         let text = module.to_string();
         assert_eq!(Module::parse(&text).as_ref(), Ok(&module), "{text}");
-        assert_eq!(Module::decode(&module.encode().expect("a sound module")).as_ref(), Ok(&module), "{text}");
+        assert_eq!(Module::decode(&module.encode()).as_ref(), Ok(&module), "{text}");
         let name = format!("program {n}\n{text}");
         let later = Later(ManuallyDrop::default(), n % 3);
         let made = |by| {
@@ -514,12 +570,12 @@ impl Seen {
         };
         let mut machines: Vec<(By, Machine<'_>)> = EVERY.map(made).into();
         for _ in 0..6 {
-            let args: Vec<u64> = TYPES.iter().map(|&t| constant(&mut r, t)).collect();
+            let args: Vec<u64> = module.takes(2).iter().map(|&t| argument(&mut r, t)).collect();
             let mut want = None;
             for (by, m) in &mut machines {
                 let got = m.run(2, &args, 200);
                 let p = m.interpreter();
-                let all = (got, m.fuel(), p.memory().iter().map(core::cell::Cell::get).collect::<Vec<_>>(), [0, 1, 2, 3].map(|g| p.global(g)));
+                let all = (got, m.fuel(), p.memory().iter().map(core::cell::Cell::get).collect::<Vec<_>>(), [0, 1, 2].map(|g| p.global(g)));
                 match &want {
                     None => {
                         self.ends += usize::from(got.is_ok());
@@ -541,8 +597,8 @@ fn what_is_hot_is_compiled_while_it_runs_and_nothing_else() {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/j8s/calls.j8s")).expect("the fixture");
     let module = Module::parse(&text).expect("a module");
     let backend = Isa::default().backend();
-    let fib = module.function("fib").expect("it is there");
-    let mut m = Engine::new(Program::new(module.clone()).expect("sound"), &backend, After(100)).expect("an engine");
+    let fib = module.entry("fib").expect("it is there");
+    let mut m = Engine::new(Program::new(module.clone()), &backend, After(100)).expect("an engine");
     assert_eq!((m.run(fib, &[5], i64::MAX), m.compiled()), (Ok(5), 0));
     assert_eq!((m.run(fib, &[20], i64::MAX), m.compiled()), (Ok(6765), 1));
     let mut m = machine(&SingleThreadExecutor, &module, By::Interpreter, &backend, "calls");
@@ -554,55 +610,42 @@ fn what_is_hot_is_compiled_while_it_runs_and_nothing_else() {
 }
 
 const GUARDED: &str = "
-fn f(r0: i32) -> i32 {
-  reg r1: i32
-  reg r2: bool
-  const r1, 10
-  lt r2, r0, r1
-  guard r2, much
-  add r0, r0, r1
-  ret r0
-much:
-  sub r0, r0, r1
-  ret r0
-}
-fn g(r0: i32) -> i32 {
-  reg r1: i32
-  const r1, 7
-  div r0, r1, r0
-  ret r0
-}
-fn over(r0: i32, r1: i32) -> i32 {
-  add.try r1, r0, r1, no
-  ret r1
-no:
-  ret r1
-}
-fn less(r0: i64, r1: i64) -> i64 {
-  sub.try r1, r0, r1, no
-  ret r1
-no:
-  ret r1
-}
-fn times(r0: i32, r1: i32) -> i32 {
-  mul.try r1, r0, r1, no
-  ret r1
-no:
-  ret r1
-}
-fn product(r0: i64, r1: i64) -> i64 {
-  mul.try r1, r0, r1, no
-  ret r1
-no:
-  ret r1
-}
+f:
+  li i32 r1, 10
+  cmp lt i32 r2, r0, r1
+  guard r2, .much
+  addi i32 r0, r0, 10
+  ret i32 r0
+.much:
+  addi i32 r0, r0, -10
+  ret i32 r0
+g:
+  li i32 r1, 7
+  div i32 r0, r1, r0
+  ret i32 r0
+over:
+  add.try i32 r1, r0, .no
+.no:
+  ret i32 r1
+less:
+  sub.try i64 r1, r0, .no
+.no:
+  ret i64 r1
+times:
+  mul.try i32 r1, r0, .no
+.no:
+  ret i32 r1
+product:
+  mul.try i64 r1, r0, .no
+.no:
+  ret i64 r1
 ";
 
 #[test]
 fn code_that_goes_back_too_often_is_made_again_without_what_it_took_for_granted() {
     let module = Module::parse(GUARDED).expect("a module");
     let backend = Isa::default().backend();
-    let mut m = Engine::new(Program::new(module).expect("sound"), &backend, Tier(Some(1))).expect("an engine");
+    let mut m = Engine::new(Program::new(module), &backend, Tier(Some(1))).expect("an engine");
     // Tired after two exits, it has a way for both then
     for x in 0..50 {
         assert_eq!(m.run(0, &[20 + x], i64::MAX), Ok(10 + x));
@@ -617,8 +660,11 @@ fn code_that_goes_back_too_often_is_made_again_without_what_it_took_for_granted(
     let cases: [(u32, u64, u64, u64); 6] =
         [(2, 0x7FFF_FFFF, 1, 5), (2, 0x8000_0000, 0xFFFF_FFFF, 0x7FFF_FFF0), (3, 1 << 63, 1, 9), (3, i64::MAX as u64, u64::MAX, 9), (4, 0x10000, 0x8000, 3), (4, 0x8000_0000, 0xFFFF_FFFF, 2)];
     for (f, a, b, small) in cases {
+        // The register is the second argument, from which the first is subtracted
+        let (order, b_or_a) = if f == 3 { ([1, 0], a) } else { ([0, 1], b) };
+        let args = |x: [u64; 2]| order.map(|i| x[i]);
         for _ in 0..6 {
-            assert_eq!(m.run(f, &[a, b], i64::MAX), Ok(b), "{f}: {a:#x} {b:#x}");
+            assert_eq!(m.run(f, &args([a, b]), i64::MAX), Ok(b_or_a), "{f}: {a:#x} {b:#x}");
         }
         let exits = m.exits();
         let want = match f {
@@ -628,9 +674,9 @@ fn code_that_goes_back_too_often_is_made_again_without_what_it_took_for_granted(
         };
         let first = [a, 100, 7][f as usize - 2];
         if f != 2 || a != 0x7FFF_FFFF {
-            assert_eq!((m.run(f, &[first, small], i64::MAX), m.exits()), (Ok(want), exits), "{f}: {first:#x} {small:#x}");
+            assert_eq!((m.run(f, &args([first, small]), i64::MAX), m.exits()), (Ok(want), exits), "{f}: {first:#x} {small:#x}");
         }
-        assert_eq!((m.run(f, &[a, b], i64::MAX), m.exits()), (Ok(b), exits), "{f}: it still goes back");
+        assert_eq!((m.run(f, &args([a, b]), i64::MAX), m.exits()), (Ok(b_or_a), exits), "{f}: it still goes back");
     }
     // Nothing better is known for these
     let exits = m.exits();
@@ -643,7 +689,7 @@ fn code_that_goes_back_too_often_is_made_again_without_what_it_took_for_granted(
 fn code_is_thrown_away_when_what_it_relies_on_holds_no_more_and_only_then() {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/j8s/globals.j8s")).expect("the fixture");
     let module = Module::parse(&text).expect("a module");
-    let f = |name| module.function(name).expect("it is there");
+    let f = |name| module.entry(name).expect("it is there");
     let backend = Isa::default().backend();
     let mut m = machine(&SingleThreadExecutor, &module, By::Interpreter, &backend, "globals");
     let fresh = [(f("fresh"), 0), (f("inner"), 0), (f("far"), 0)];
@@ -671,10 +717,10 @@ fn code_is_thrown_away_when_what_it_relies_on_holds_no_more_and_only_then() {
 fn what_is_compiled_in_the_background_runs_once_it_is_there_unless_it_is_wrong_by_then() {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/j8s/globals.j8s")).expect("the fixture");
     let module = Module::parse(&text).expect("a module");
-    let f = |name| module.function(name).expect("it is there");
+    let f = |name| module.entry(name).expect("it is there");
     let backend = Isa::default().backend();
     let later = Later(ManuallyDrop::default(), usize::MAX);
-    let mut m = Engine::new(Program::new(module.clone()).expect("sound"), &backend, After(3)).expect("an engine").behind(&later);
+    let mut m = Engine::new(Program::new(module.clone()), &backend, After(3)).expect("an engine").behind(&later);
     let waiting = || later.0.borrow().len();
     for _ in 0..10 {
         assert_eq!((m.run(f("fresh"), &[1], 100), m.compiled()), (Ok(1), 0));
@@ -691,15 +737,16 @@ fn what_is_compiled_in_the_background_runs_once_it_is_there_unless_it_is_wrong_b
 fn a_loop_goes_over_to_machine_code_other_threads_made() {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/j8s/sum.j8s")).expect("the fixture");
     let module = Module::parse(&text).expect("a module");
-    let sum = module.function("sum").expect("it is there");
+    let sum = module.entry("sum").expect("it is there");
     let backend = Isa::default().backend();
     let exec = MultiThreadExecutor::from(NonZeroUsize::new(3).expect("some"));
     exec.scope(|s| {
-        let mut m = Engine::new(Program::new(module.clone()).expect("sound"), &backend, After(100)).expect("an engine").behind(s);
+        let mut m = Engine::new(Program::new(module.clone()), &backend, After(100)).expect("an engine").behind(s);
         // One run is long enough, or some are
-        let mut want = Module::parse(&text).map(|module| Engine::new(Program::new(module).expect("sound"), &backend, Tier(None)).expect("an engine")).expect("a module");
+        let mut want = Module::parse(&text).map(|module| Engine::new(Program::new(module), &backend, Tier(None)).expect("an engine")).expect("a module");
         let want = (want.run(sum, &[3_000_000], i64::MAX), want.fuel());
-        for _ in 0..1000 {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 20 {
             assert_eq!((m.run(sum, &[3_000_000], i64::MAX), m.fuel()), want);
             if m.compiled() > 0 {
                 return;

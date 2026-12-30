@@ -1,115 +1,107 @@
-; Calls: recursion, a trap that goes through callers, more arguments than there are registers for them.
-;! fib(20) = 6765
-;! fib(20) fuel 1000 = trap out of fuel
-;! even(500) = true
-;! even(501) = false
-;! even(100000) = trap stack overflow
-;! outer(7, 2) = 13
-;! outer(7, 0) = trap divide by zero
-;! ten() = 5432109876
-;! "main, really"(4) = 16.0
+// Calls: recursion, a trap that goes through callers, more arguments than there are registers for them.
+//! fib(20) = 6765
+//! fib(20) fuel 1000 = trap out of fuel
+//! even(500) = 1
+//! even(501) = 0
+//! even(100000) = trap stack overflow
+//! outer(7, 2) = 13
+//! outer(7, 0) = trap divide by zero
+//! ten() = 5432109876
+//! main.really(0x40800000) = 16.0
 
-fn fib(r0: i32) -> i32 {
-  reg r1, r2, r3: i32
-  reg r4: bool
-  const r1, 2
-  lt r4, r0, r1
-  if r4, small
-  const r2, 1
-  sub r2, r0, r2
-  call r2, fib, r2
-  sub r3, r0, r1
-  call r3, fib, r3
-  add r0, r2, r3
-small:
-  ret r0
-}
+fib:
+  li i32 r1, 2
+  br lt i32 r0, r1, .small
+  li i32 r2, 1
+  sub i32 r2, r0, r2
+  call i32 r2, fib, 2
+  sub i32 r3, r0, r1
+  call i32 r3, fib, 3
+  add i32 r0, r2, r3
+.small:
+  ret i32 r0
 
-fn even(r0: i32) -> bool {
-  reg r1: i32
-  reg r2: bool
-  eq r2, r0, r1
-  if r2, yes
-  const r1, 1
-  sub r0, r0, r1
-  call r2, odd, r0
-yes:
-  ret r2
-}
+even:
+  li i32 r1, 0
+  cmp eq i32 r2, r0, r1
+  brt r2, .yes
+  li i32 r1, 1
+  sub i32 r0, r0, r1
+  call i32 r2, odd, 0
+.yes:
+  ret i32 r2
 
-fn odd(r0: i32) -> bool {
-  reg r1: i32
-  reg r2: bool
-  eq r2, r0, r1
-  if r2, no
-  const r1, 1
-  sub r0, r0, r1
-  call r2, even, r0
-  ret r2
-no:
-  const r2, false
-  ret r2
-}
+odd:
+  li i32 r1, 0
+  br eq i32 r0, r1, .no
+  li i32 r1, 1
+  sub i32 r0, r0, r1
+  call i32 r2, even, 0
+  ret i32 r2
+.no:
+  li i32 r2, 0
+  ret i32 r2
 
-fn outer(r0: i64, r1: i64) -> i64 {
-  reg r2: i64
-  call r2, inner, r0, r1
-  add r2, r2, r2
-  add r2, r2, r0
-  ret r2
-}
+outer:
+  call i64 r2, inner, 0
+  add i64 r2, r2, r2
+  add i64 r2, r2, r0
+  ret i64 r2
 
-fn inner(r0: i64, r1: i64) -> i64 {
-  div r0, r0, r1
-  ret r0
-}
+inner:
+  div i64 r0, r0, r1
+  ret i64 r0
 
-fn ten() -> i64 {
-  reg r0, r1, r2, r3, r4, r5, r6, r7, r8, r9: i64
-  const r0, 0
-  const r1, 1
-  const r2, 2
-  const r3, 3
-  const r4, 4
-  const r5, 5
-  const r6, 6
-  const r7, 7
-  const r8, 8
-  const r9, 9
-  call r0, digits, r5, r4, r3, r2, r1, r0, r9, r8, r7, r6
-  ret r0
-}
+ten:
+  li i64 r0, 0
+  li i64 r1, 1
+  li i64 r2, 2
+  li i64 r3, 3
+  li i64 r4, 4
+  li i64 r5, 5
+  li i64 r6, 6
+  li i64 r7, 7
+  li i64 r8, 8
+  li i64 r9, 9
+  mv i64 r10, r5
+  mv i64 r11, r4
+  mv i64 r12, r3
+  mv i64 r13, r2
+  mv i64 r14, r1
+  mv i64 r15, r0
+  mv i64 r16, r9
+  mv i64 r17, r8
+  mv i64 r18, r7
+  mv i64 r19, r6
+  call i64 r0, digits, 10
+  ret i64 r0
 
-fn digits(r0: i64, r1: i64, r2: i64, r3: i64, r4: i64, r5: i64, r6: i64, r7: i64, r8: i64, r9: i64) -> i64 {
-  reg r10: i64
-  const r10, 10
-  mul r0, r0, r10
-  add r0, r0, r1
-  mul r0, r0, r10
-  add r0, r0, r2
-  mul r0, r0, r10
-  add r0, r0, r3
-  mul r0, r0, r10
-  add r0, r0, r4
-  mul r0, r0, r10
-  add r0, r0, r5
-  mul r0, r0, r10
-  add r0, r0, r6
-  mul r0, r0, r10
-  add r0, r0, r7
-  mul r0, r0, r10
-  add r0, r0, r8
-  mul r0, r0, r10
-  add r0, r0, r9
-  ret r0
-}
+digits:
+  li i64 r10, 10
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r1
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r2
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r3
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r4
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r5
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r6
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r7
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r8
+  mul i64 r0, r0, r10
+  add i64 r0, r0, r9
+  ret i64 r0
 
-fn "main, really"(r0: f32) -> f32 {
-  call r0, "\"square\"", r0
-  ret r0
-}
+main.really:
+  call f32 r0, square, 0
+  ret f32 r0
 
-fn "\"square\""(r0: f32) -> f32 {
-  mul r0, r0, r0
-  ret r0
-}
+square:
+  mul f32 r0, r0, r0
+  ret f32 r0

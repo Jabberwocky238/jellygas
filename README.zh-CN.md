@@ -34,10 +34,10 @@ mliruno      指令选择、寄存器分配、可执行内存、出口表
 | `graph` | SSA 图、操作、帧状态、合法性检查 | `frame` |
 | `build` | 字节码到图：控制流、合并、循环、内联、虚拟对象、推迟的写入 | `graph` `frame` |
 | `opt` | 化简 phi、循环外提、删死代码、展开语言节点 | `graph` |
-| `backend` | 图到机器码、装入、出口；**只有这层出现 mliruno** | `graph` |
+| `backend` | 图到机器码、装入、出口；**引擎里只有这层出现 mliruno** | `graph` |
 | `stack` | 帧、寄存器窗口、调用、退栈、给回收器看引用 | `frame` |
 | `engine` | 热度、触发编译、进入机器码、退出后恢复帧 | 以上各层 |
-| `bytecode` | 自己的字节码；对引擎来说只是一种语言 | 以上各层 |
+| `bytecode` | 自己的字节码，用 mliruno 的 op 宏声明；对引擎来说只是一种语言 | 以上各层 |
 
 引擎里不出现任何语言的概念，不依赖 `j8*`，也不依赖 paragc。
 
@@ -57,7 +57,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 
 ### 文件
 
-`src/` 平铺，不建文件夹。每个文件属于一层，`tests/layers.rs` 查它只引用了上表允许的层、mliruno 只出现在 `backend`：
+`src/` 平铺，不建文件夹。每个文件属于一层，`tests/layers.rs` 查它只引用了上表允许的层、mliruno 只出现在 `backend` 和 `bytecode`：
 
 | 层 | 文件 |
 |---|---|
@@ -68,7 +68,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | `backend` | `unit.rs` `lower.rs` `native.rs` `code.rs` |
 | `stack` | `stack.rs` |
 | `engine` | `engine.rs` `inbox.rs`（后台编完的机器码从这里交回，无锁） |
-| `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs`（构图） `program.rs` `steps.rs`（解释） |
+| `bytecode` | `instructions.rs`（指令声明） `isa.rs`（寄存器、类型、方言） `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs`（构图） `program.rs` `steps.rs`（解释） |
 
 ### 核心类型和 trait
 
@@ -115,7 +115,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | list（建对象） | 2.32 ms | 1.50 ms |
 | fib（调用） | 8.8 ms | 5.7 ms |
 
-编译夹具里的全部函数：1 个线程 23.7 ms，2 个 14.1，4 个 9.4，8 个 7.8。
+这张表是换字节码之前量的，换完以后处理函数那一列持平或更快（table 5.3 ms）。编译夹具里的全部函数：1 个线程 23.7 ms，2 个 14.1，4 个 9.4，8 个 7.8。
 试过把比较和它后面的跳转合成一步：有的快一成，有的慢一成，没有留。
 
 ## 现状
@@ -151,18 +151,37 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 用来不靠任何语言单独测试引擎，也是 `Source` 和 `Stack` 的第一个使用者。`Program` 解释它，`Engine` 把函数或循环换成机器码；
 两种跑法的结果、内存和剩下的燃料都一样。
 
-- 类型属于寄存器，不写在指令上；不是参数的寄存器从 0 开始。
-- 推测是指令的一部分：`guard r, L`、`add.try d, a, b, L` 不成立时去 L，机器码在这里退回解释器。
-- `throw r` 抛一个 i64，`catch from, to, L, r` 接住一段指令和它们调用的函数抛出的东西；陷阱接不住。
-- `record` 声明对象有哪些字段，`new`、`get`、`set` 用它；引用不能当数用，对象到 `Program` 释放才回收。
-- `.j8s` 是文本，一行一条，`;` 起注释。`Module::parse` 读，`Display` 写。
-- `.j8c` 是二进制，格式见 `src/binary.rs`。一个模块只有一种编码，别的写法一律拒收。
+```
+//! fib(20) = 6765
+fib:
+  li i32 r1, 2
+  br lt i32 r0, r1, .small      // .small 只在 fib 里有效
+  li i32 r2, 1
+  sub i32 r2, r0, r2
+  call i32 r2, fib, 2           // 被调者的 r0 就是这里的 r2，结果也写回 r2
+  sub i32 r3, r0, r1
+  call i32 r3, fib, 3
+  add i32 r0, r2, r3
+.small:
+  ret i32 r0
+```
 
-`tests/j8s` 里每个 `.j8s` 旁边是它的 `.j8c`，开头写着各函数该给出什么：
+- **指令用 mliruno 的 `#[mlir::op]` 声明**（`src/instructions.rs`）：文本和 64 位编码都从声明来，编码、解码、汇编、反汇编不另写。
+- **没有函数声明**。不以 `.` 开头的标签是入口，`.x` 是入口内部的标签，跳转不能出入口。入口里没写过就先读的寄存器是参数，返回类型看 `ret`。
+- **寄存器没有类型**，类型写在指令上：操作数取寄存器的低位，结果高位补 0。`rN` 是数，`oN` 是引用，一个编号在一个入口里只能是其中一种，
+  所以引用不会被当成数用，也伪造不出来。
+- `call ty d, entry, n`：被调者的寄存器从调用者的第 n 个开始，参数事先放在那里，不用另抄。
+- 推测是指令的一部分：`guard r, .L`、`add.try ty d, b, .L` 不成立时去 .L，机器码在这里退回解释器。
+- `throw r` 抛一个 i64，`catch .from, .to, .L, r` 接住一段指令和它们调用的入口抛出的东西；陷阱接不住。
+- `record` 声明对象有哪些字段，`new`、`get`、`set` 用它；对象到 `Program` 释放才回收。
+- `.j8s` 是文本，一行一条，`//` 起注释。`Module::parse` 读，`Display` 写。
+- `.j8c` 是二进制，格式见 `src/binary.rs`。一个模块只有一种编码，别的写法一律拒收。拿到手的 `Module` 一定检查过。
+
+`tests/j8s` 里每个 `.j8s` 旁边是它的 `.j8c`，开头写着各入口该给出什么：
 
 ```
-;! sum(65537) = 2147516416.0 exits 1
-;! sum(1000000) fuel 100 = trap out of fuel
+//! sum(65537) = 2147516416.0 exits 1
+//! sum(1000000) fuel 100 = trap out of fuel
 ```
 
 改了例子以后用 `J8C_BLESS=1 cargo test --test bytecode` 重写 `.j8c`。

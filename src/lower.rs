@@ -382,7 +382,15 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             Op::Convert(op, a) => self.convert(*op, *a, rep)?,
             Op::Select(c, a, b) => {
                 let (c, a, b) = (self.value(*c)?, self.value(*a)?, self.value(*b)?);
-                self.out.select(c, a, b)
+                if rep == Rep::Bool {
+                    // As `i1` it may be taken for a condition in two parts, and on x86 mliruno can then leave a compare that nothing selects
+                    let (a, b) = (self.bits(a, rep, Rep::I32)?, self.bits(b, rep, Rep::I32)?);
+                    let x = self.out.select(c, a, b);
+                    let zero = self.int(Rep::I32, 0);
+                    self.out.icmp(ICmpPredicate::Ne, x, zero)
+                } else {
+                    self.out.select(c, a, b)
+                }
             }
             Op::Load(access, p, offset) => self.load(*access, *p, *offset, rep)?,
             Op::Store(access, p, offset, x) => {

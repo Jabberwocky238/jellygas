@@ -2,8 +2,7 @@
 
 use core::cell::Cell;
 
-use crate::bytecode::{Insn, Module, R, Trap};
-use crate::check::Unsound;
+use crate::bytecode::{Module, Trap};
 use crate::engine::{Caught, Event, Interpreter, Link, Running};
 use crate::expand::Cursor;
 use crate::heap::Heap;
@@ -13,9 +12,9 @@ use crate::stack::{Kind, Layout};
 use crate::steps::Step;
 use crate::{eval, text};
 
-/// A sound module with its memory.
+/// A module with its memory.
 ///
-/// A run gives the same, and leaves the same in the memory, whatever of it is compiled. Arguments are as [`Insn::Const`] has them.
+/// A run gives the same, and leaves the same in the memory, whatever of it is compiled. Arguments are the bits of the values, the high ones 0.
 #[derive(Debug)]
 pub struct Program {
     module: Module,
@@ -53,17 +52,17 @@ impl Program {
     /// A global that was changed as often is one that changes.
     const SETTLED: u32 = 3;
 
-    pub fn new(module: Module) -> Result<Self, Unsound> {
-        module.check()?;
-        Ok(Self {
-            memory: vec![Cell::new(0); module.memory as usize].into(),
+    pub fn new(module: Module) -> Self {
+        let globals = module.file.globals.len();
+        Self {
+            memory: vec![Cell::new(0); module.file.memory as usize].into(),
             heap: Box::default(),
-            globals: vec![Cell::new(0); module.globals.len()].into(),
-            changes: vec![Cell::new(0); module.globals.len()].into(),
+            globals: vec![Cell::new(0); globals].into(),
+            changes: vec![Cell::new(0); globals].into(),
             often: module.functions.iter().map(|f| vec![Cell::new(false); f.code.len()].into()).collect(),
             steps: module.functions.iter().map(Step::all).collect(),
             module,
-        })
+        }
     }
 
     /// The value of a global.
@@ -118,19 +117,13 @@ impl Program {
         &self.steps[f as usize]
     }
 
-    /// What the call at `pc` of `f` calls, and with which registers.
-    pub(crate) fn callee(&self, f: u32, pc: usize) -> (u32, &[R]) {
-        let Insn::Call(_, g, args) = &self.module.functions[f as usize].code[pc] else { unreachable!("a call") };
-        (*g, args)
-    }
-
     pub(crate) fn heap(&self) -> &Heap {
         &self.heap
     }
 
     /// A new object of the record.
     pub(crate) fn object(&self, record: u32) -> u64 {
-        self.heap.make(record, self.module.records[record as usize].fields.len())
+        self.heap.make(record, self.module.file.records[record as usize].1.len())
     }
 }
 
@@ -181,8 +174,7 @@ impl Interpreter for Program {
 
     /// References are never from outside.
     fn accepts(&self, f: u32, args: &[u64]) -> bool {
-        let function = &self.module.functions[f as usize];
-        let types = &function.registers[..function.params.into()];
+        let types = self.module.takes(f);
         args.len() == types.len() && args.iter().zip(types).all(|(&x, &ty)| if ty == Rep::Word { x == 0 } else { eval::low(ty, x) == x })
     }
 
@@ -192,7 +184,7 @@ impl Interpreter for Program {
 
     fn left(&self, f: u32, pc: u32) -> Option<Belief> {
         let i = &self.module.functions[f as usize].code[pc as usize];
-        (PlainFunction::speculates(self, f, i) && !self.often[f as usize][pc as usize].replace(true)).then_some(Belief::Seldom(f, pc))
+        (PlainFunction::speculates(i) && !self.often[f as usize][pc as usize].replace(true)).then_some(Belief::Seldom(f, pc))
     }
 
     fn catch(&self, f: u32, pc: u32, trap: &Trap) -> Option<Caught> {

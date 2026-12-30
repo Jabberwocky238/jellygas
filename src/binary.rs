@@ -1,274 +1,204 @@
-//! `.j8c`: bytecode as bytes.
+//! `.j8c`: bytecode as a file.
 //!
-//! ```text
-//! file     = "j8c\0" version:u8 memory:uint count:uint record* count:uint global* count:uint function*
-//! record   = name:(uint bytes) count:uint type*
-//! global   = name:(uint bytes) type
-//! function = name:(uint bytes) params:uint result:type count:uint type* count:uint insn* count:uint handler*
-//! handler  = from:uint to:uint target:uint register:uint
-//! type     = 0 bool | 1 i32 | 2 i64 | 3 f32 | 4 f64 | 5 ref
-//! insn     = number:u8 operand*           numbers and operands: `Kind`
-//! operand  = register, function, offset, record, global, field:uint | target:int, from the instruction itself
-//!          | constant: a byte of a bool, an int of an integer, the bytes of a float, lowest first, nothing of a ref
-//!          | arguments: count:uint register*
-//! uint     = LEB128, 7 bits a byte, lowest first; int = a uint of 2n, or -2n - 1 of a negative n
-//! ```
-//!
-//! A module has exactly one such form: what differs from it, as a number with needless bytes, is no file.
+//! `j8c`, 0, the version, then the parts of the module in the order of `File`, the code last: words of 8 bytes, the low byte first. A number is in groups of 7
+//! bits, the low ones first, each but the last with its high bit set, in as few bytes as it takes; a list or a name is its length and what is in it. A
+//! module has one file, and nothing else is taken for one.
 
-use crate::bytecode::{Function, Global, Handler, Insn, Kind, Module, Operand, Record, Shape};
-use crate::check::Unsound;
+use mliruno::context::{ControlFlowGraph, StaticSingleAssignment};
+
+use crate::bytecode::{Entry, File, Handler, Module};
+use crate::isa::Jelly;
 use crate::op::Rep;
 
-const MAGIC: &[u8; 4] = b"j8c\0";
-const VERSION: u8 = 1;
-const TYPES: [Rep; 6] = [Rep::Bool, Rep::I32, Rep::I64, Rep::F32, Rep::F64, Rep::Word];
+const MAGIC: [u8; 4] = *b"j8c\0";
+const VERSION: u8 = 2;
 
 /// Why bytes are no `.j8c`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BadFile {
-    /// They do not start as one.
+    /// It does not start as one.
     NotOne,
-    /// It is of another version.
+    /// Of another version.
     Version(u8),
-    /// At this byte: it ends, or has something there is not.
-    Malformed(usize),
-    /// Something is not written the one way it can be, or something follows the module.
-    NotCanonical,
-    Unsound(Unsound),
+    /// It ends early, goes on too long, or something is not written the way it is.
+    Malformed,
+    /// The code is wrong.
+    Unsound(String),
 }
 
 impl core::fmt::Display for BadFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NotOne => f.write_str("not a j8c file"),
+            Self::NotOne => f.write_str("not a .j8c"),
             Self::Version(v) => write!(f, "version {v}, not {VERSION}"),
-            Self::Malformed(at) => write!(f, "malformed at byte {at}"),
-            Self::NotCanonical => f.write_str("not in its one form"),
-            Self::Unsound(e) => e.fmt(f),
+            Self::Malformed => f.write_str("malformed"),
+            Self::Unsound(why) => f.write_str(why),
         }
     }
 }
 
 impl core::error::Error for BadFile {}
 
-impl Module {
-    /// The `.j8c` of a sound module.
-    pub fn encode(&self) -> Result<Vec<u8>, Unsound> {
-        self.check()?;
-        Ok(self.write())
+/// Something that is in a file.
+trait Part: Sized {
+    fn put(&self, out: &mut Vec<u8>);
+
+    /// Takes it from the front.
+    fn take(from: &mut &[u8]) -> Option<Self>;
+}
+
+impl Part for u8 {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.push(*self);
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, BadFile> {
-        let Some((magic, rest)) = bytes.split_first_chunk() else { return Err(BadFile::NotOne) };
-        if magic != MAGIC {
-            return Err(BadFile::NotOne);
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        from.split_off_first().copied()
+    }
+}
+
+impl Part for u32 {
+    fn put(&self, out: &mut Vec<u8>) {
+        let mut x = *self;
+        while x > 0x7F {
+            out.push(x.to_le_bytes()[0] | 0x80);
+            x >>= 7;
         }
-        match rest.first() {
-            Some(&VERSION) => {}
-            Some(&v) => return Err(BadFile::Version(v)),
-            None => return Err(BadFile::Malformed(bytes.len())),
-        }
-        let mut r = Reader { bytes, at: MAGIC.len() + 1 };
-        let module = r.module().ok_or(BadFile::Malformed(r.at))?;
-        module.check().map_err(BadFile::Unsound)?;
-        if module.write() == bytes { Ok(module) } else { Err(BadFile::NotCanonical) }
+        out.push(x.to_le_bytes()[0]);
     }
 
-    fn write(&self) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
-        out.push(VERSION);
-        uint(&mut out, self.memory.into());
-        uint(&mut out, self.records.len() as u64);
-        for k in &self.records {
-            name(&mut out, &k.name);
-            types(&mut out, &k.fields);
-        }
-        uint(&mut out, self.globals.len() as u64);
-        for g in &self.globals {
-            name(&mut out, &g.name);
-            out.push(type_number(g.ty));
-        }
-        uint(&mut out, self.functions.len() as u64);
-        for f in &self.functions {
-            name(&mut out, &f.name);
-            uint(&mut out, f.params.into());
-            out.push(type_number(f.result));
-            types(&mut out, &f.registers);
-            uint(&mut out, f.code.len() as u64);
-            for (pc, i) in (0..).zip(&f.code) {
-                insn(&mut out, f, pc, i);
-            }
-            uint(&mut out, f.handlers.len() as u64);
-            for h in &f.handlers {
-                for n in [h.from, h.to, h.target, h.register.into()] {
-                    uint(&mut out, n.into());
-                }
-            }
-        }
-        out
-    }
-}
-
-fn type_number(ty: Rep) -> u8 {
-    (0..).zip(TYPES).find(|x| x.1 == ty).map_or(u8::MAX, |x| x.0)
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "the low bits are what is wanted")]
-fn uint(out: &mut Vec<u8>, mut n: u64) {
-    while n >= 0x80 {
-        out.push(n as u8 | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
-
-fn name(out: &mut Vec<u8>, name: &str) {
-    uint(out, name.len() as u64);
-    out.extend(name.as_bytes());
-}
-
-fn types(out: &mut Vec<u8>, types: &[Rep]) {
-    uint(out, types.len() as u64);
-    out.extend(types.iter().map(|&t| type_number(t)));
-}
-
-fn int(out: &mut Vec<u8>, n: i64) {
-    uint(out, (n << 1 ^ n >> 63).cast_unsigned());
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "a constant's high bits are 0")]
-fn insn(out: &mut Vec<u8>, f: &Function, pc: i64, i: &Insn) {
-    let (kind, operands) = i.parts();
-    out.push(kind.code());
-    let mut ty = Rep::None;
-    for (shape, x) in kind.shape().iter().zip(operands) {
-        match x {
-            Operand::Register(r) => {
-                ty = f.registers[usize::from(r)];
-                uint(out, r.into());
-            }
-            Operand::Constant(x) => match ty {
-                Rep::Word => {}
-                Rep::Bool => out.push(x as u8),
-                Rep::I32 => int(out, (x as u32).cast_signed().into()),
-                Rep::F32 => out.extend((x as u32).to_le_bytes()),
-                Rep::F64 => out.extend(x.to_le_bytes()),
-                _ => int(out, x.cast_signed()),
-            },
-            Operand::Number(n) if *shape == Shape::Target => int(out, i64::from(n) - pc),
-            Operand::Number(n) => uint(out, n.into()),
-            Operand::Arguments(rs) => {
-                uint(out, rs.len() as u64);
-                for r in rs {
-                    uint(out, r.into());
-                }
-            }
-        }
-    }
-}
-
-struct Reader<'b> {
-    bytes: &'b [u8],
-    at: usize,
-}
-
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let bytes = self.bytes.get(self.at..self.at.checked_add(n)?)?;
-        self.at += n;
-        Some(bytes)
-    }
-
-    fn byte(&mut self) -> Option<u8> {
-        self.take(1).map(|b| b[0])
-    }
-
-    fn uint(&mut self) -> Option<u64> {
-        let mut n = 0;
-        for shift in (0..64).step_by(7) {
-            let b = u64::from(self.byte()?);
-            // Of the tenth byte there is room for one bit
-            if shift == 63 && b > 1 {
-                return None;
-            }
-            n |= (b & 0x7F) << shift;
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        let mut x = 0;
+        for shift in (0..35).step_by(7) {
+            let b = u8::take(from)?;
+            x |= u64::from(b & 0x7F) << shift;
             if b < 0x80 {
-                return Some(n);
+                return Self::try_from(x).ok().filter(|_| b != 0 || shift == 0);
             }
         }
         None
     }
+}
 
-    fn int(&mut self) -> Option<i64> {
-        let n = self.uint()?;
-        Some((n >> 1).cast_signed() ^ -(n & 1).cast_signed())
+impl Part for u16 {
+    fn put(&self, out: &mut Vec<u8>) {
+        u32::from(*self).put(out);
     }
 
-    fn small<T: TryFrom<u64>>(&mut self) -> Option<T> {
-        self.uint()?.try_into().ok()
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        u32::take(from)?.try_into().ok()
+    }
+}
+
+impl Part for u64 {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend(self.to_le_bytes());
     }
 
-    /// So many of something, each of a byte at least: no more than are there are made room for.
-    fn many<T>(&mut self, mut one: impl FnMut(&mut Self, u32) -> Option<T>) -> Option<Vec<T>> {
-        let n: u32 = self.small()?;
-        if n as usize > self.bytes.len() - self.at {
-            return None;
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        from.split_off(..8)?.try_into().ok().map(Self::from_le_bytes)
+    }
+}
+
+impl Part for Rep {
+    fn put(&self, out: &mut Vec<u8>) {
+        (0..).zip(Self::ALL).filter(|(_, t)| t == self).for_each(|(n, _): (u8, _)| out.push(n));
+    }
+
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        Self::ALL.get(usize::from(u8::take(from)?)).copied()
+    }
+}
+
+impl Rep {
+    /// What a field can be; the place is its number in a file.
+    pub(crate) const ALL: [Self; 5] = [Self::I32, Self::I64, Self::F32, Self::F64, Self::Word];
+}
+
+impl<T: Part> Part for Vec<T> {
+    fn put(&self, out: &mut Vec<u8>) {
+        u32::try_from(self.len()).expect("fewer than 2^32 of anything").put(out);
+        for x in self {
+            x.put(out);
         }
-        (0..n).map(|i| one(self, i)).collect()
     }
 
-    fn ty(&mut self) -> Option<Rep> {
-        self.byte().and_then(|b| TYPES.get(usize::from(b)).copied())
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        (0..u32::take(from)?).map(|_| T::take(from)).collect()
+    }
+}
+
+impl Part for String {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.as_bytes().to_vec().put(out);
     }
 
-    fn module(&mut self) -> Option<Module> {
-        Some(Module {
-            memory: self.small()?,
-            records: self.many(|r, _| Some(Record { name: r.name()?, fields: r.many(|r, _| r.ty())? }))?,
-            globals: self.many(|r, _| Some(Global { name: r.name()?, ty: r.ty()? }))?,
-            functions: self.many(|r, _| r.function())?,
-        })
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        Self::from_utf8(Vec::take(from)?).ok()
+    }
+}
+
+impl<A: Part, B: Part> Part for (A, B) {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+        self.1.put(out);
     }
 
-    fn name(&mut self) -> Option<String> {
-        let n = self.small()?;
-        core::str::from_utf8(self.take(n)?).ok().map(Into::into)
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        Some((A::take(from)?, B::take(from)?))
     }
+}
 
-    fn function(&mut self) -> Option<Function> {
-        let name = self.name()?;
-        let (params, result) = (self.small()?, self.ty()?);
-        let registers = self.many(|r, _| r.ty())?;
-        let code = self.many(|r, pc| r.insn(&registers, pc))?;
-        let handlers = self.many(|r, _| Some(Handler { from: r.small()?, to: r.small()?, target: r.small()?, register: r.small()? }))?;
-        Some(Function { name, registers, params, result, code, handlers })
-    }
+/// The parts of a struct, one after the other.
+macro_rules! parts {
+    ($($t:ident { $($field:ident)* })*) => {$(
+        impl Part for $t {
+            fn put(&self, out: &mut Vec<u8>) {
+                $(self.$field.put(out);)*
+            }
 
-    fn insn(&mut self, registers: &[Rep], pc: u32) -> Option<Insn> {
-        let kind = Kind::from_code(self.byte()?)?;
-        let mut ty = Rep::None;
-        let mut operands = Vec::with_capacity(4);
-        for shape in kind.shape() {
-            operands.push(match shape {
-                Shape::Register => {
-                    let r = self.small()?;
-                    ty = *registers.get(usize::from(r))?;
-                    Operand::Register(r)
-                }
-                Shape::Constant => Operand::Constant(match ty {
-                    Rep::Word => 0,
-                    Rep::Bool => self.byte()?.into(),
-                    Rep::I32 => u64::from(i32::try_from(self.int()?).ok()?.cast_unsigned()),
-                    Rep::F32 => u32::from_le_bytes(self.take(4)?.try_into().ok()?).into(),
-                    Rep::F64 => u64::from_le_bytes(self.take(8)?.try_into().ok()?),
-                    _ => self.int()?.cast_unsigned(),
-                }),
-                Shape::Target => Operand::Number(u32::try_from(self.int()?.checked_add(pc.into())?).ok()?),
-                Shape::Offset | Shape::Function | Shape::Record | Shape::Global | Shape::Field => Operand::Number(self.small()?),
-                Shape::Arguments => Operand::Arguments(self.many(|r, _| r.small())?),
-            });
+            fn take(from: &mut &[u8]) -> Option<Self> {
+                Some(Self { $($field: Part::take(from)?),* })
+            }
         }
-        Insn::new(kind, operands)
+    )*};
+}
+
+parts! {
+    File { memory records globals entries constants code }
+    Entry { name start handlers }
+    Handler { from to target register }
+}
+
+impl Module {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = [&MAGIC[..], &[VERSION]].concat();
+        self.file.put(&mut out);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, BadFile> {
+        let (&version, mut rest) = bytes.strip_prefix(&MAGIC).and_then(<[u8]>::split_first).ok_or(BadFile::NotOne)?;
+        if version != VERSION {
+            return Err(BadFile::Version(version));
+        }
+        let file = File::take(&mut rest).filter(|_| rest.is_empty()).ok_or(BadFile::Malformed)?;
+        let module = Self::new(file).map_err(|(at, why)| BadFile::Unsound(at.map_or(why.clone(), |at| format!("instruction {at}: {why}"))))?;
+        module.file.words(|_, _| ()).map_err(BadFile::Unsound)?;
+        Ok(module)
+    }
+}
+
+impl File {
+    /// Has mliruno read the code, which refuses what is no instruction, and shows it as text.
+    pub(crate) fn words<T>(&self, mut show: impl FnMut(usize, &str) -> T) -> Result<Vec<T>, String> {
+        let (dialects, ctx) = Jelly::alone();
+        let mut cfg = ControlFlowGraph::new(&ctx);
+        let mut ssa = StaticSingleAssignment::new(&mut cfg);
+        let region = ssa.create_region();
+        let bytes: Vec<u8> = self.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        dialects.parse_mc("jelly", &ctx, &mut ssa, region, &bytes).map_err(|e| format!("instruction {}: {e}", e.offset() / 8))?;
+        let text = dialects.print_asm(&ctx, &ssa, region).map_err(|e| e.to_string())?;
+        Ok(text.lines().filter(|l| !l.ends_with(':')).enumerate().map(|(at, line)| show(at, line)).collect())
     }
 }

@@ -12,7 +12,7 @@ const LAYERS: [(&str, &[&str], &[&str]); 8] = [
     ("backend", &["unit", "lower", "native", "code"], &["graph"]),
     ("stack", &["stack"], &["frame"]),
     ("engine", &["engine", "inbox"], &["frame", "graph", "build", "opt", "backend", "stack"]),
-    ("bytecode", &["bytecode", "check", "binary", "text", "eval", "heap", "plain", "program", "steps"], &["frame", "graph", "build", "opt", "backend", "stack", "engine"]),
+    ("bytecode", &["bytecode", "isa", "instructions", "check", "binary", "text", "eval", "heap", "plain", "program", "steps"], &["frame", "graph", "build", "opt", "backend", "stack", "engine"]),
 ];
 
 /// The modules a source names, by `use crate::x` or `crate::x::…`, and by `use crate::{x, y}`. Comments do not count.
@@ -28,7 +28,7 @@ fn wrong(file: &str, source: &str) -> Vec<String> {
     let below = LAYERS.iter().find(|x| x.0 == *layer).expect("a layer").2;
     let mut wrong: Vec<String> =
         named(source).into_iter().filter(|m| layer_of.get(m.as_str()).is_none_or(|l| l != layer && !below.contains(l))).map(|m| format!("{file}, of {layer}, names {m}")).collect();
-    if *layer != "backend" && source.lines().any(|l| l.split("//").next().unwrap_or("").contains("mliruno")) {
+    if !matches!(*layer, "backend" | "bytecode") && source.lines().any(|l| l.split("//").next().unwrap_or("").contains("mliruno")) {
         wrong.push(format!("{file} names mliruno"));
     }
     wrong

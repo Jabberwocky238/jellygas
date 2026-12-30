@@ -1,111 +1,90 @@
-; Arithmetic at the edges, and constants in all the ways they are written.
-;! div(-7, 2) = -3
-;! div(-2147483648, -1) = trap overflow
-;! div(1, 0) = trap divide by zero
-;! rem(-7, 2) = -1
-;! rem(-9223372036854775808, -1) = 0
-;! rem(1, 0) = trap divide by zero
-;! unsigned(-1, 10) = 429496734
-;! collatz(27) = 111
-;! round(2.5) = 2
-;! round(nan) = 0
-;! round(-inf) = -9223372036854775808
-;! same(0.0, -0.0) = true
-;! same(nan, nan) = false
-;! least(0.0, -0.0) = -0.0
-;! least(1.0, nan) = nan
-;! constants() = 3
-;! payload() = nan.0x7ff8000000000001
+// Arithmetic at the edges, and constants in all the ways they are written.
+//! div(-7, 2) = -3
+//! div(-2147483648, -1) = trap overflow
+//! div(1, 0) = trap divide by zero
+//! rem(-7, 2) = -1
+//! rem(-9223372036854775808, -1) = 0
+//! rem(1, 0) = trap divide by zero
+//! unsigned(-1, 10) = 429496734
+//! collatz(27) = 111
+//! round(2.5) = 2
+//! round(nan) = 0
+//! round(-inf) = -9223372036854775808
+//! same(0.0, -0.0) = 1
+//! same(nan, nan) = 0
+//! least(0.0, -0.0) = -0.0
+//! least(1.0, nan) = nan
+//! constants() = 3
+//! payload() = nan.0x7ff8000000000001
 
-fn div(r0: i32, r1: i32) -> i32 {
-  div r0, r0, r1
-  ret r0
-}
+div:
+  div i32 r0, r0, r1
+  ret i32 r0
 
-fn rem(r0: i64, r1: i64) -> i64 {
-  rem r0, r0, r1
-  ret r0
-}
+rem:
+  rem i64 r0, r0, r1
+  ret i64 r0
 
-fn unsigned(r0: i32, r1: i32) -> i32 {
-  reg r2: i32
-  div.u r2, r0, r1
-  rem.u r0, r0, r1
-  add r0, r0, r2
-  ret r0
-}
+unsigned:
+  divu i32 r2, r0, r1
+  remu i32 r0, r0, r1
+  add i32 r0, r0, r2
+  ret i32 r0
 
-fn collatz(r0: i64) -> i32 {
-  reg r1, r2, r3: i64
-  reg r4, r5: i32
-  reg r6: bool
-  const r1, 1
-  const r3, 3
-  const r5, 1
-  jump test
-again:
-  and r2, r0, r1
-  bits r6, r2
-  if r6, odd
-  shr.u r0, r0, r1
-  jump count
-odd:
-  mul r0, r0, r3
-  add r0, r0, r1
-count:
-  add r4, r4, r5
-test:
-  ne r6, r0, r1
-  if r6, again
-  ret r4
-}
+collatz:
+  li i32 r4, 0
+  li i64 r1, 1
+  li i64 r3, 3
+  j .test
+.again:
+  and i64 r2, r0, r1
+  mv i64 r6, r2
+  brt r6, .odd
+  shru i64 r0, r0, r1
+  j .count
+.odd:
+  mul i64 r0, r0, r3
+  add i64 r0, r0, r1
+.count:
+  addi i32 r4, r4, 1
+.test:
+  br ne i64 r0, r1, .again
+  ret i32 r4
 
-fn round(r0: f64) -> i64 {
-  reg r1: i64
-  nearest r0, r0
-  int r1, r0
-  ret r1
-}
+round:
+  round f64 near r0, r0
+  cvt i64 f64 r1, r0
+  ret i64 r1
 
-fn same(r0: f64, r1: f64) -> bool {
-  reg r2: bool
-  eq r2, r0, r1
-  ret r2
-}
+same:
+  cmp eq f64 r2, r0, r1
+  ret i32 r2
 
-fn least(r0: f32, r1: f32) -> f32 {
-  min r0, r0, r1
-  ret r0
-}
+least:
+  min f32 r0, r0, r1
+  ret f32 r0
 
-fn constants() -> i32 {
-  reg r0, r1: i32
-  reg r2: i64
-  reg r3, r4: f32
-  reg r5, r6: f64
-  reg r7, r8: bool
-  const r1, 0xffffffff
-  sub r0, r0, r1
-  const r2, -9223372036854775808
-  const r2, 0xffffffffffffffff
-  const r3, 0.1
-  const r5, 1e-300
-  const r6, -inf
-  lt r7, r6, r5
-  const r8, true
-  eq r7, r7, r8
-  guard r7, bad
-  const r4, inf
-  lt r7, r3, r4
-  guard r7, bad
-  const r1, 2
-  add r0, r0, r1
-bad:
-  ret r0
-}
+constants:
+  li i32 r0, 0
+  li i32 r1, 0xffffffff
+  sub i32 r0, r0, r1
+  li i64 r2, -9223372036854775808
+  li i64 r2, 0xffffffffffffffff
+  li f32 r3, 0.1
+  li f64 r5, 1e-300
+  li f64 r6, -inf
+  cmp lt f64 r7, r6, r5
+  li i32 r8, 1
+  cmp eq i32 r7, r7, r8
+  guard r7, .bad
+  li f32 r4, inf
+  cmp lt f32 r7, r3, r4
+  guard r7, .bad
+  li i32 r1, 2
+  add i32 r0, r0, r1
+.bad:
+  ret i32 r0
 
-fn payload() -> f64 {
-  reg r0: f64
-  const r0, nan.0x7ff8000000000001
-  ret r0
-}
+payload:
+  li f64 r0, nan.0x7ff8000000000001
+  ret f64 r0

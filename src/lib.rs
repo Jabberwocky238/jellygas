@@ -22,6 +22,10 @@ mod frame;
 mod graph;
 mod heap;
 mod inbox;
+// The macro wants each argument on a line of its own
+#[rustfmt::skip]
+mod instructions;
+mod isa;
 mod lower;
 mod native;
 mod op;
@@ -38,8 +42,7 @@ mod verify;
 
 pub use binary::BadFile;
 pub use build::Here;
-pub use bytecode::{Function, Global, Handler, Insn, Module, R, Record, Trap};
-pub use check::Unsound;
+pub use bytecode::{Module, Trap};
 pub use code::{Code, Left};
 pub use engine::{After, Background, Caught, Engine, Event, Interpreter, Link, Never, Policy, Running};
 pub use expand::Cursor;
