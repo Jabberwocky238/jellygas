@@ -29,6 +29,17 @@ impl core::error::Error for Unsound {}
 impl Module {
     pub fn check(&self) -> Result<(), Unsound> {
         let mut names = BTreeSet::new();
+        for k in &self.records {
+            let why = if !names.insert(&k.name) {
+                "there are two records of that name"
+            } else if k.fields.contains(&Rep::None) {
+                "a field without a type"
+            } else {
+                continue;
+            };
+            return Err(Unsound { function: k.name.clone(), pc: None, why: why.into() });
+        }
+        names.clear();
         for f in &self.functions {
             let bad = |pc, why: String| Unsound { function: f.name.clone(), pc, why };
             if !names.insert(&f.name) {
@@ -40,6 +51,10 @@ impl Module {
             }
         }
         Ok(())
+    }
+
+    fn record(&self, k: u32) -> Result<&[Rep], String> {
+        self.records.get(k as usize).map(|k| &k.fields[..]).ok_or_else(|| format!("there is no record {k}"))
     }
 
     fn check_insn(&self, f: &Function, i: &Insn) -> Result<(), String> {
@@ -57,6 +72,8 @@ impl Module {
                 let high = match ty(d) {
                     Rep::Bool => x >> 1,
                     Rep::I32 | Rep::F32 => x >> 32,
+                    // There is only the reference to nothing
+                    Rep::Word => x,
                     _ => 0,
                 };
                 if high == 0 { Ok(()) } else { Err(format!("{x:#x} is no {}", ty(d).name())) }
@@ -82,6 +99,12 @@ impl Module {
             }
             Insn::Return(a) => is(a, f.result),
             Insn::Throw(a) => is(a, Rep::I64),
+            Insn::New(d, k) => self.record(k).and(is(d, Rep::Word)),
+            Insn::Get(x, o, k, i) | Insn::Set(x, o, k, i) => {
+                let fields = self.record(k)?;
+                let ty = fields.get(i as usize).ok_or_else(|| format!("there is no field {i}"))?;
+                is(o, Rep::Word).and(is(x, *ty))
+            }
         }
     }
 }
@@ -91,7 +114,7 @@ impl Function {
     pub const MAX_PARAMS: u16 = 255;
 
     fn check_header(&self) -> Result<(), String> {
-        let known = |r: &Rep| !matches!(r, Rep::None | Rep::Word);
+        let known = |r: &Rep| *r != Rep::None;
         if !self.registers.iter().chain([&self.result]).all(known) {
             return Err("a register or the result has no type of the bytecode".into());
         }
@@ -120,7 +143,7 @@ impl Rep {
             Self::I64 => "i64",
             Self::F32 => "f32",
             Self::F64 => "f64",
-            Self::Word => "word",
+            Self::Word => "ref",
         }
     }
 
@@ -175,7 +198,7 @@ impl Compare {
 impl Convert {
     fn takes(self, from: Rep, to: Rep) -> bool {
         match self {
-            Self::Bits => from != to,
+            Self::Bits => from != to && from != Rep::Word && to != Rep::Word,
             Self::Sext => (from, to) == (Rep::I32, Rep::I64),
             Self::IntToFloat | Self::UintToFloat => from.is_integer() && to.is_float(),
             Self::FloatToInt | Self::FloatToUint => from.is_float() && to.is_integer(),

@@ -12,7 +12,7 @@ const LAYERS: [(&str, &[&str], &[&str]); 8] = [
     ("backend", &["unit", "lower", "native", "code"], &["graph"]),
     ("stack", &["stack"], &["frame"]),
     ("engine", &["engine"], &["frame", "graph", "build", "opt", "backend", "stack"]),
-    ("bytecode", &["bytecode", "check", "binary", "text", "eval", "plain", "program"], &["frame", "graph", "build", "opt", "backend", "stack", "engine"]),
+    ("bytecode", &["bytecode", "check", "binary", "text", "eval", "heap", "plain", "program"], &["frame", "graph", "build", "opt", "backend", "stack", "engine"]),
 ];
 
 /// The modules a source names, by `use crate::x` or `crate::x::…`, and by `use crate::{x, y}`. Comments do not count.

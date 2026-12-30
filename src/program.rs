@@ -6,8 +6,9 @@ use crate::bytecode::{Insn, Module, Trap};
 use crate::check::Unsound;
 use crate::engine::{Caught, Event, Interpreter, Link, Running};
 use crate::expand::Cursor;
-use crate::op::{Rep, V};
-use crate::plain::{NoNode, Plain, PlainFunction};
+use crate::heap::Heap;
+use crate::op::{Access, Compare, Op, Rep, V};
+use crate::plain::{Is, Plain, PlainFunction};
 use crate::stack::{Kind, Layout};
 use crate::{eval, text};
 
@@ -18,6 +19,8 @@ use crate::{eval, text};
 pub struct Program {
     module: Module,
     memory: Box<[Cell<u8>]>,
+    /// Machine code knows its address.
+    heap: Box<Heap>,
 }
 
 /// Of so many registers, without a reference.
@@ -41,7 +44,7 @@ impl Layout for Numbers {
 impl Program {
     pub fn new(module: Module) -> Result<Self, Unsound> {
         module.check()?;
-        Ok(Self { memory: vec![Cell::new(0); module.memory as usize].into(), module })
+        Ok(Self { memory: vec![Cell::new(0); module.memory as usize].into(), heap: Box::default(), module })
     }
 
     pub fn module(&self) -> &Module {
@@ -50,6 +53,11 @@ impl Program {
 
     pub fn memory(&self) -> &[Cell<u8>] {
         &self.memory
+    }
+
+    /// How many objects were made: compiled code does without some.
+    pub fn objects(&self) -> usize {
+        self.heap.count()
     }
 
     fn bytes(&self, address: u64, offset: u32, bytes: u8) -> Result<&[Cell<u8>], Trap> {
@@ -111,6 +119,13 @@ impl Program {
                 }
                 Insn::Return(a) => return Ok(Event::Return(a.into())),
                 Insn::Trap => return Err(Trap::Unreachable),
+                Insn::New(d, k) => (d, self.heap.make(k, self.module.records[k as usize].fields.len())),
+                Insn::Get(d, o, k, i) => (d, self.heap.field(get(o), k, i).ok_or(Trap::BadReference)?.get()),
+                Insn::Set(v, o, k, i) => {
+                    self.heap.field(get(o), k, i).ok_or(Trap::BadReference)?.set(get(v));
+                    frame.pc += 1;
+                    continue;
+                }
                 Insn::Throw(a) => return Err(Trap::Thrown(get(a).cast_signed())),
             };
             x[usize::from(d)] = value;
@@ -145,11 +160,37 @@ impl Interpreter for Program {
     }
 
     fn source(&self, f: u32, link: Link) -> PlainFunction<'_> {
-        PlainFunction::new(&self.module, f, self.memory.as_ptr() as usize, link)
+        PlainFunction::new(&self.module, f, self.memory.as_ptr() as usize, link, &self.heap)
     }
 
-    fn expand(&self, node: &NoNode, _: &mut Cursor<'_, Plain>) -> Option<V> {
-        match *node {}
+    fn expand(&self, node: &Is, c: &mut Cursor<'_, Plain>) -> Option<V> {
+        let null = c.push(Op::Bits(0), Rep::Word);
+        let there = c.push(Op::Compare(Compare::Ne, node.object, null), Rep::Bool);
+        c.push(Op::Check(there, true, node.state), Rep::None);
+        let head = c.push(Op::Load(Access { bytes: 8, signed: false, anywhere: false }, node.object, 0), Rep::I64);
+        let want = c.push(Op::Bits(node.record.into()), Rep::I64);
+        let right = c.push(Op::Compare(Compare::Eq, head, want), Rep::Bool);
+        c.push(Op::Check(right, true, node.state), Rep::None);
+        None
+    }
+
+    fn make(&self, &record: &u32, fields: &[u64]) -> u64 {
+        let o = self.heap.make(record, fields.len());
+        for (i, &x) in (0..).zip(fields) {
+            self.heap.field(o, record, i).expect("a field of a new object").set(x);
+        }
+        o
+    }
+
+    fn write(&self, address: u64, offset: i32, word: u64) {
+        self.heap.word(address, offset).set(word);
+    }
+
+    /// References are never from outside.
+    fn accepts(&self, f: u32, args: &[u64]) -> bool {
+        let function = &self.module.functions[f as usize];
+        let types = &function.registers[..function.params.into()];
+        args.len() == types.len() && args.iter().zip(types).all(|(&x, &ty)| if ty == Rep::Word { x == 0 } else { eval::low(ty, x) == x })
     }
 
     fn run(&self, frame: &mut Running<'_>) -> Event<Trap> {

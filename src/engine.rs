@@ -87,6 +87,21 @@ pub trait Interpreter: Sized {
     /// Whether, and where, the function catches what comes from its instruction `pc`.
     fn catch(&self, f: u32, pc: u32, trap: &Self::Trap) -> Option<Caught>;
 
+    /// Makes an object machine code did without.
+    fn make(&self, object: &<Self::Language as Language>::Object, _fields: &[u64]) -> u64 {
+        unreachable!("{object:?} is not made")
+    }
+
+    /// Does a store machine code put off.
+    fn write(&self, _address: u64, offset: i32, _word: u64) {
+        unreachable!("nothing is written at {offset}")
+    }
+
+    /// Whether the function may be run from outside with these words.
+    fn accepts(&self, f: u32, args: &[u64]) -> bool {
+        args.len() == self.arguments(f)
+    }
+
     fn out_of_fuel(&self) -> Self::Trap;
 
     fn too_deep(&self) -> Self::Trap;
@@ -155,8 +170,9 @@ impl Link {
         Ok(if rep == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), rep) })
     }
 
-    /// Calls the function `f`; its result, of type `rep`. When it traps the code goes back, so no register is set before this.
+    /// Calls the function `f`; its result, of type `rep`. The arguments are real. When it traps the code goes back, so no register is set before this.
     pub fn call<S: Source>(self, h: &mut Here<'_, S>, f: u32, args: &[V], rep: Rep) -> Result<V, String> {
+        h.flush()?;
         let thrown = h.state_thrown();
         let cx = h.push(Op::Param(0), Rep::I64);
         for (i, &a) in args.iter().enumerate() {
@@ -316,6 +332,7 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
     /// Runs the function `f`. Entering a function, jumping to the same or an earlier instruction, and catching take 1 of the fuel; the run ends when none is
     /// left.
     pub fn run(&mut self, f: u32, args: &[u64], fuel: i64) -> Result<u64, I::Trap> {
+        assert!(self.interpreter.accepts(f, args), "function {f} does not take {args:x?}");
         let this = core::ptr::from_ref(self).cast();
         self.shared(|s| (s.cx.budget, s.trapped, s.depth, s.engine) = (fuel, 0, 0, this));
         self.invoke(f, args)
@@ -547,9 +564,23 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
             let state = g.state(left.exit.state);
             // The outermost was counted when the machine code was entered
             s.depth += state.frames.len() as u64 - 1;
+            let value = |v: V| left.word(&s.cx, v).expect("a value of the state").0;
+            let word = |slot: &Slot, objects: &[u64], blank: u64| match *slot {
+                Slot::Value(v) => value(v),
+                Slot::Object(i) => objects[i as usize],
+                Slot::Dead => blank,
+            };
+            let mut objects: Vec<u64> = Vec::with_capacity(state.objects.len());
+            for o in &state.objects {
+                let fields: Vec<u64> = o.fields.iter().map(|x| word(x, &objects, 0)).collect();
+                objects.push(self.interpreter.make(&o.kind, &fields));
+            }
+            for (address, offset, x) in &state.writes {
+                self.interpreter.write(value(*address), *offset, word(x, &objects, 0));
+            }
             for frame in &state.frames {
                 let blank = self.interpreter.layout(frame.func).blank();
-                let word = |slot: &Slot| if let Slot::Value(v) = slot { left.word(&s.cx, *v).expect("a value of the state").0 } else { blank };
+                let word = |slot: &Slot| word(slot, &objects, blank);
                 let registers: Vec<u64> = frame.slots.iter().map(word).collect();
                 let code = self.frame_of(frame.func);
                 match frame.ret {

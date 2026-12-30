@@ -12,7 +12,7 @@ pub trait Language {
     /// Names a function of the interpreter.
     type Func: Clone + Debug + PartialEq;
     /// What an object is besides its fields.
-    type Object: Clone + Debug;
+    type Object: Clone + Debug + PartialEq;
 }
 
 #[derive(Clone, Debug)]
@@ -63,8 +63,9 @@ pub struct Object<O> {
 pub struct FrameState<L: Language> {
     /// Outermost first. One that has called the next goes on after that call.
     pub frames: Vec<Frame<L::Func, Vec<Slot>>>,
+    /// Each after those in its fields.
     pub objects: Vec<Object<L::Object>>,
-    /// Stores compiled code has put off: address, offset and value.
+    /// Stores compiled code has put off, in their order: address, offset and value.
     pub writes: Vec<(V, i32, Slot)>,
     /// The instructions of the interpreter that ran and are not charged yet.
     pub owed: u32,
@@ -157,6 +158,12 @@ impl<L: Language> Graph<L> {
         self.insts.push(Inst { op, rep, block: b });
         self.blocks[b as usize].insts.push(v);
         v
+    }
+
+    /// A value that is in no block: it stands for something that is not there, and nothing of the graph may read it.
+    pub(crate) fn stand_in(&mut self, rep: Rep) -> V {
+        self.insts.push(Inst { op: Op::Bits(0), rep, block: Self::ENTRY });
+        op::index(self.insts.len() - 1)
     }
 
     /// Adds a phi to `b`, before what is no phi. Its inputs may come later (`phi_mut`): those of a loop are not known at its head.

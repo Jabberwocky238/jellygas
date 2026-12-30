@@ -4,6 +4,8 @@ use crate::build::Here;
 use crate::graph::Language;
 use crate::op::{Rep, V};
 
+type Object<S> = <<S as Source>::Language as Language>::Object;
+
 /// What the walk has to know of an instruction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Step {
@@ -72,6 +74,16 @@ pub trait Source: Sized {
 
     /// Makes nodes of the instruction at `here.pc()`. A state is of before it, so it is asked for before a register is set.
     fn translate(&self, here: &mut Here<'_, Self>) -> Result<Flow<Self>, String>;
+
+    /// Makes an object that did without being made ([`Here::create`]) after all; its value. The fields are real.
+    fn make(&self, _: &mut Here<'_, Self>, object: &Object<Self>, _fields: &[V]) -> Result<V, String> {
+        Err(format!("{object:?} cannot be made"))
+    }
+
+    /// Does a store that was put off ([`Here::put_off`]).
+    fn write(&self, _: &mut Here<'_, Self>, _address: V, offset: i32, _value: V) -> Result<(), String> {
+        Err(format!("nothing is written at {offset}"))
+    }
 
     /// The type of a register that has values of both types where two ways meet; `None` when there is none.
     fn join(&self, a: Rep, b: Rep) -> Option<Rep> {

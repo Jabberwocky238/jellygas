@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jellygas::{After, Backend, BadFile, Binary, Compare, Convert, Engine, Function, Handler, Insn, Isa, Module, Overflowing, Policy, Program, R, Rep, Trap, Unary, same};
+use jellygas::{After, Backend, BadFile, Binary, Compare, Convert, Engine, Function, Handler, Insn, Isa, Module, Overflowing, Policy, Program, R, Record, Rep, Trap, Unary, same};
 
-/// `;! function(arguments) fuel n = result exits n`
+/// `;! function(arguments) fuel n = result exits n made n`: how often its machine code goes back, and the objects made then
 struct Says {
     line: String,
     f: u32,
@@ -15,6 +15,7 @@ struct Says {
     fuel: i64,
     gives: Result<u64, String>,
     exits: Option<u64>,
+    made: Option<usize>,
 }
 
 struct Fixture {
@@ -30,9 +31,10 @@ fn says(module: &Module, line: &str) -> Option<Says> {
     let f = module.function(name.trim_matches('"'))?;
     let function = &module.functions[f as usize];
     let args = args.split(',').map(str::trim).filter(|a| !a.is_empty()).zip(&function.registers).map(|(a, ty)| ty.parse(a)).collect::<Option<Vec<_>>>()?;
+    let (gives, made) = gives.rsplit_once(" made ").map_or(Some((gives, None)), |(g, n)| Some((g, Some(n.parse().ok()?))))?;
     let (gives, exits) = gives.rsplit_once(" exits ").map_or(Some((gives, None)), |(g, n)| Some((g, Some(n.parse().ok()?))))?;
     let gives = if let Some(trap) = gives.strip_prefix("trap ") { Err(trap.into()) } else { Ok(function.result.parse(gives)?) };
-    (args.len() == usize::from(function.params)).then(|| Says { line: line.into(), f, args, fuel, gives, exits })
+    (args.len() == usize::from(function.params)).then(|| Says { line: line.into(), f, args, fuel, gives, exits, made })
 }
 
 fn fixtures() -> Vec<Fixture> {
@@ -132,6 +134,9 @@ fn what_a_fixture_says_is_what_it_gives_interpreted_and_compiled() {
                 if let (By::MachineCode, Some(n)) = (by, says.exits) {
                     assert_eq!(m.exits(), n, "{name}: {}", says.line);
                 }
+                if let (By::MachineCode, Some(n)) = (by, says.made) {
+                    assert_eq!(m.interpreter().objects(), n, "{name}: {}", says.line);
+                }
                 let after = (m.fuel(), m.interpreter().memory().iter().map(core::cell::Cell::get).collect());
                 if let Some(before) = &before {
                     assert!(*before == after, "{name}: {} by {by:?} leaves {} fuel, not {}, or another memory", says.line, after.0, before.0);
@@ -198,6 +203,15 @@ fn text_that_is_none_is_refused_where_it_is_wrong() {
         (f("reg r1: i64\na:\nret r0\nb:\ncatch b, a, a, r1"), 1, "a catch without"),
         (f("a:\nret r0\nb:\ncatch a, b, a, r0"), 1, "a catch without"),
         (f("a:\nret r0\ncatch a, c, a, r0"), 4, "no label `c`"),
+        ("record p(i32)\nrecord p()".into(), 2, "two records"),
+        ("record p(i32".into(), 1, "is missing"),
+        (f("reg r1: ref\nnew r1, p\nret r0"), 3, "no record `p`"),
+        ("record p(i32)\n".to_string() + &f("reg r1: ref\nget r0, r1, p, 1\nret r0"), 4, "no field 1"),
+        ("record p(i64)\n".to_string() + &f("reg r1: ref\nget r0, r1, p, 0\nret r0"), 4, "r0 is i32, not i64"),
+        ("record p(i32)\n".to_string() + &f("set r0, r0, p, 0\nret r0"), 3, "r0 is i32, not ref"),
+        (f("reg r1: ref\nconst r1, 1\nret r0"), 3, "no ref"),
+        (f("reg r1: ref\nbits r0, r1\nret r0"), 3, "none of ref to i32"),
+        (f("reg r1: ref\nstore64 r1, r0, 0\nret r0"), 3, "none of ref"),
         (f("ret r0 !"), 2, "what is `!`?"),
     ];
     for (text, line, why) in cases {
@@ -210,13 +224,13 @@ fn text_that_is_none_is_refused_where_it_is_wrong() {
 #[test]
 fn bytes_that_are_none_are_refused_and_what_is_taken_has_one_form() {
     let empty = Module::default().encode().expect("a sound module");
-    assert_eq!(empty, b"j8c\0\x01\0\0");
+    assert_eq!(empty, b"j8c\0\x01\0\0\0");
     assert_eq!(Module::decode(b"j8s\0\x01\0\0"), Err(BadFile::NotOne));
     assert_eq!(Module::decode(b"j8"), Err(BadFile::NotOne));
     assert_eq!(Module::decode(b"j8c\0\x02\0\0"), Err(BadFile::Version(2)));
-    assert_eq!(Module::decode(b"j8c\0\x01\x80\0\0"), Err(BadFile::NotCanonical), "0 in two bytes");
-    assert_eq!(Module::decode(b"j8c\0\x01\0\0\0"), Err(BadFile::NotCanonical), "a byte after the module");
-    assert!(matches!(Module::decode(b"j8c\0\x01\0\xFF\xFF\xFF\xFF\x0F"), Err(BadFile::Malformed(_))), "functions there is no room for");
+    assert_eq!(Module::decode(b"j8c\0\x01\x80\0\0\0"), Err(BadFile::NotCanonical), "0 in two bytes");
+    assert_eq!(Module::decode(b"j8c\0\x01\0\0\0\0"), Err(BadFile::NotCanonical), "a byte after the module");
+    assert!(matches!(Module::decode(b"j8c\0\x01\0\0\xFF\xFF\xFF\xFF\x0F"), Err(BadFile::Malformed(_))), "functions there is no room for");
     for Fixture { path, module, .. } in fixtures() {
         let bytes = module.encode().expect("a sound module");
         for end in 0..bytes.len() {
@@ -237,7 +251,7 @@ fn bytes_that_are_none_are_refused_and_what_is_taken_has_one_form() {
 
 #[test]
 fn an_unsound_module_has_no_file() {
-    let f = |code| Module { memory: 0, functions: vec![Function { name: "f".into(), registers: vec![Rep::I32], params: 0, result: Rep::I32, code, handlers: Vec::new() }] };
+    let f = |code| Module { memory: 0, records: Vec::new(), functions: vec![Function { name: "f".into(), registers: vec![Rep::I32], params: 0, result: Rep::I32, code, handlers: Vec::new() }] };
     assert!(f(vec![Insn::Return(0)]).encode().is_ok());
     for code in [vec![], vec![Insn::Const(0, 1 << 32), Insn::Return(0)], vec![Insn::Jump(1)], vec![Insn::Return(1)], vec![Insn::Const(0, 1)]] {
         let m = f(code);
@@ -267,7 +281,8 @@ impl Random {
     }
 }
 
-const TYPES: [Rep; 5] = [Rep::Bool, Rep::I32, Rep::I64, Rep::F32, Rep::F64];
+const TYPES: [Rep; 6] = [Rep::Bool, Rep::I32, Rep::I64, Rep::F32, Rep::F64, Rep::Word];
+const RECORDS: [(&str, &[Rep]); 2] = [("pair", &[Rep::I64, Rep::Word]), ("mixed", &[Rep::Word, Rep::F32, Rep::Bool, Rep::I32, Rep::F64])];
 const EACH: usize = 3;
 
 /// Three registers of each type; the first of each are the parameters.
@@ -280,6 +295,7 @@ fn constant(r: &mut Random, ty: Rep) -> u64 {
     let float = r.of(&[0.0, -0.0, 1.0, -1.5, 0.1, 1e10, -1e30, 2.5, f64::INFINITY, f64::NAN]);
     let int = r.of(&[0, 1, 2, 7, 31, 100, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 1 << 63, u64::MAX, u64::MAX / 3]);
     match ty {
+        Rep::Word => 0,
         Rep::Bool => int & 1,
         Rep::I32 => int & 0xFFFF_FFFF,
         #[expect(clippy::cast_possible_truncation, reason = "any value does")]
@@ -291,7 +307,7 @@ fn constant(r: &mut Random, ty: Rep) -> u64 {
 
 fn insn(r: &mut Random, functions: u32, len: usize) -> Insn {
     use Binary::{Add, And, CopySign, Div, DivU, Max, Min, Mul, Or, Rem, RemU, Rotl, Rotr, Shl, Shr, ShrU, Sub, Xor};
-    let number = r.of(&TYPES[1..]);
+    let number = r.of(&TYPES[1..5]);
     let integer = r.of(&[Rep::I32, Rep::I64]);
     let float = r.of(&[Rep::F32, Rep::F64]);
     let any = r.of(&TYPES);
@@ -300,6 +316,19 @@ fn insn(r: &mut Random, functions: u32, len: usize) -> Insn {
     match reg(Rep::Bool) as usize + reg(Rep::I32) as usize * 7 + reg(Rep::F64) as usize * 13 {
         k if k % 29 == 0 => Insn::Return(reg(Rep::I64)),
         k if k % 31 == 1 => Insn::Jump(target),
+        k if k % 5 == 3 => {
+            let k = u32::from(r.below(4) == 0);
+            let fields = RECORDS[k as usize].1;
+            let i = r.below(fields.len());
+            let (o, x) = (register(r, Rep::Word), register(r, fields[i]));
+            let i = u32::try_from(i).expect("a few fields");
+            match r.below(4) {
+                0 => Insn::New(o, k),
+                1 | 2 => Insn::Set(x, o, k, i),
+                _ => Insn::Get(x, o, k, i),
+            }
+        }
+        k if k % 41 == 4 => Insn::Compare(r.of(&[Compare::Eq, Compare::Ne]), register(r, Rep::Bool), register(r, Rep::Word), register(r, Rep::Word)),
         k if k % 37 == 2 => Insn::Throw(reg(Rep::I64)),
         _ => match r.below(20) {
             0..=2 => Insn::Const(register(r, any), constant(r, any)),
@@ -354,6 +383,7 @@ fn insn(r: &mut Random, functions: u32, len: usize) -> Insn {
 }
 
 fn program(r: &mut Random) -> Module {
+    let records = RECORDS.iter().map(|(name, fields)| Record { name: (*name).into(), fields: fields.to_vec() }).collect();
     let functions = (0..3)
         .map(|i| {
             let len = 4 + r.below(30);
@@ -367,10 +397,10 @@ fn program(r: &mut Random) -> Module {
                 Handler { from, to: from + 1 + u32::try_from(r.below(len - from as usize)).expect("a short function"), target, register: register(r, Rep::I64) }
             };
             let handlers = (0..r.below(3)).map(|_| handler(r)).collect();
-            Function { name: format!("f{i}"), registers, params: 5, result: Rep::I64, code, handlers }
+            Function { name: format!("f{i}"), registers, params: 6, result: Rep::I64, code, handlers }
         })
         .collect();
-    Module { memory: 128, functions }
+    Module { memory: 128, records, functions }
 }
 
 /// The bits of a NaN are not promised, so these never make an integer of a float's bits, nor store a float.

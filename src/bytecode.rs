@@ -13,14 +13,24 @@ pub type R = u16;
 pub struct Module {
     /// The bytes of its memory, which starts as 0.
     pub memory: u32,
+    /// What objects are made of.
+    pub records: Vec<Record>,
     pub functions: Vec<Function>,
+}
+
+/// The fields of an object, each with its type; they start as 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    /// No other record of the module has it.
+    pub name: String,
+    pub fields: Vec<Rep>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     /// No other function of the module has it.
     pub name: String,
-    /// The type of each register: `Bool`, `I32`, `I64`, `F32` or `F64`.
+    /// The type of each register: `Bool`, `I32`, `I64`, `F32`, `F64`, or `Word`: a reference to an object of any record, or to none.
     pub registers: Vec<Rep>,
     /// The first registers are the parameters.
     pub params: u16,
@@ -77,6 +87,12 @@ pub enum Insn {
     Trap,
     /// Throws an `i64`.
     Throw(R),
+    /// A new object of the record.
+    New(R, u32),
+    /// A field of an object, which traps unless it is of that record.
+    Get(R, R, u32, u32),
+    /// Its first register is the value.
+    Set(R, R, u32, u32),
 }
 
 /// Why a run ended without a result.
@@ -89,6 +105,8 @@ pub enum Trap {
     Unreachable,
     OutOfFuel,
     StackOverflow,
+    /// To no object, or one of another record.
+    BadReference,
     /// Nobody caught it.
     Thrown(i64),
 }
@@ -103,6 +121,7 @@ impl core::fmt::Display for Trap {
             Self::Unreachable => "unreachable",
             Self::OutOfFuel => "out of fuel",
             Self::StackOverflow => "stack overflow",
+            Self::BadReference => "bad reference",
         })
     }
 }
@@ -127,6 +146,9 @@ pub(crate) enum Kind {
     Return,
     Trap,
     Throw,
+    New,
+    Get,
+    Set,
 }
 
 /// What an operand is.
@@ -136,6 +158,9 @@ pub(crate) enum Shape {
     /// Of the type of the register before it.
     Constant,
     Offset,
+    Record,
+    /// By its number.
+    Field,
     Target,
     Function,
     /// All that are left.
@@ -151,8 +176,8 @@ pub(crate) enum Operand {
 }
 
 impl Kind {
-    /// The number of each instruction in a file, which never changes, and its name; ordered by number.
-    pub(crate) const ALL: [(u8, &str, Self); 65] = [
+    /// The number of each instruction in a file, which never changes, and its name.
+    pub(crate) const ALL: [(u8, &str, Self); 68] = [
         (0x00, "const", Self::Const),
         (0x01, "mov", Self::Move),
         (0x02, "select", Self::Select),
@@ -218,6 +243,9 @@ impl Kind {
         (0x64, "load32", Self::Load(4, true)),
         (0x65, "load32.u", Self::Load(4, false)),
         (0x66, "load64", Self::Load(8, false)),
+        (0x70, "new", Self::New),
+        (0x71, "get", Self::Get),
+        (0x72, "set", Self::Set),
     ];
     /// As `ALL`, of the instructions that store.
     pub(crate) const STORES: [(u8, &str, Self); 4] = [(0x68, "store8", Self::Store(1)), (0x69, "store16", Self::Store(2)), (0x6a, "store32", Self::Store(4)), (0x6b, "store64", Self::Store(8))];
@@ -247,7 +275,7 @@ impl Kind {
     }
 
     pub(crate) fn shape(self) -> &'static [Shape] {
-        use Shape::{Arguments, Constant, Function, Offset, Register, Target};
+        use Shape::{Arguments, Constant, Field, Function, Offset, Record, Register, Target};
         match self {
             Self::Const => &[Register, Constant],
             Self::Move | Self::Unary(_) | Self::Convert(_) => &[Register, Register],
@@ -260,6 +288,8 @@ impl Kind {
             Self::Call => &[Register, Function, Arguments],
             Self::Return | Self::Throw => &[Register],
             Self::Trap => &[],
+            Self::New => &[Register, Record],
+            Self::Get | Self::Set => &[Register, Register, Record, Field],
         }
     }
 }
@@ -286,6 +316,9 @@ impl Insn {
             Self::Return(a) => (Kind::Return, vec![Reg(a)]),
             Self::Trap => (Kind::Trap, Vec::new()),
             Self::Throw(a) => (Kind::Throw, vec![Reg(a)]),
+            Self::New(d, k) => (Kind::New, vec![Reg(d), Number(k)]),
+            Self::Get(d, o, k, i) => (Kind::Get, vec![Reg(d), Reg(o), Number(k), Number(i)]),
+            Self::Set(x, o, k, i) => (Kind::Set, vec![Reg(x), Reg(o), Number(k), Number(i)]),
         }
     }
 
@@ -310,6 +343,9 @@ impl Insn {
             (Kind::Guard, [Some(Reg(c)), Some(Number(t)), None, None]) => Self::Guard(c, t),
             (Kind::Call, [Some(Reg(d)), Some(Number(f)), Some(Arguments(args)), None]) => Self::Call(d, f, args),
             (Kind::Return, [Some(Reg(a)), None, None, None]) => Self::Return(a),
+            (Kind::New, [Some(Reg(d)), Some(Number(k)), None, None]) => Self::New(d, k),
+            (Kind::Get, [Some(Reg(d)), Some(Reg(o)), Some(Number(k)), Some(Number(i))]) => Self::Get(d, o, k, i),
+            (Kind::Set, [Some(Reg(x)), Some(Reg(o)), Some(Number(k)), Some(Number(i))]) => Self::Set(x, o, k, i),
             (Kind::Throw, [Some(Reg(a)), None, None, None]) => Self::Throw(a),
             (Kind::Trap, [None, None, None, None]) => Self::Trap,
             _ => return None,
@@ -332,7 +368,7 @@ impl Insn {
     /// The register it writes.
     pub fn result(&self) -> Option<R> {
         match *self {
-            Self::Store(..) | Self::Jump(_) | Self::If(..) | Self::Guard(..) | Self::Return(_) | Self::Trap | Self::Throw(_) => None,
+            Self::Store(..) | Self::Set(..) | Self::Jump(_) | Self::If(..) | Self::Guard(..) | Self::Return(_) | Self::Trap | Self::Throw(_) => None,
             _ => self.registers().next(),
         }
     }

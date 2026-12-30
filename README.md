@@ -66,7 +66,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | `backend` | `unit.rs` `lower.rs` `native.rs` `code.rs` |
 | `stack` | `stack.rs` |
 | `engine` | `engine.rs` |
-| `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `plain.rs`（构图） `program.rs`（解释） |
+| `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs`（构图） `program.rs`（解释） |
 
 ### 核心类型和 trait
 
@@ -102,7 +102,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 - [x] 装入、入口和出口表用 mliruno 的 `CodeCache`（`Code`）；引擎里没有平台相关的代码
 - [x] 通用构图（`Graph::build`，语言实现 `Source`）：沿控制流走、合并、循环头、类型变宽后重来、事实的合并与失效、帧状态、从循环头进入
 - [x] 构图里的内联；一次出口恢复多个帧
-- [ ] 构图里没有真正建出来的对象、推迟的写入（图能表示，构图还不会产生）
+- [x] 构图里没有真正建出来的对象、推迟的写入：汇合处、循环里都能带着走，退出时由解释器补建、补写
 - [x] 执行栈（`Stack`）：帧、寄存器窗口、调用、尾调用、返回、逐帧退栈、给回收器看引用
 - [x] 抛出与接住（跨解释的帧、机器码和内联的帧）；按热度自己编译，循环中途也能换过去
 - [x] 自己的字节码（`.j8c`、`.j8s`），解释执行与机器码对照
@@ -128,6 +128,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 - 类型属于寄存器，不写在指令上；不是参数的寄存器从 0 开始。
 - 推测是指令的一部分：`guard r, L`、`add.try d, a, b, L` 不成立时去 L，机器码在这里退回解释器。
 - `throw r` 抛一个 i64，`catch from, to, L, r` 接住一段指令和它们调用的函数抛出的东西；陷阱接不住。
+- `record` 声明对象有哪些字段，`new`、`get`、`set` 用它；引用不能当数用，对象到 `Program` 释放才回收。
 - `.j8s` 是文本，一行一条，`;` 起注释。`Module::parse` 读，`Display` 写。
 - `.j8c` 是二进制，格式见 `src/binary.rs`。一个模块只有一种编码，别的写法一律拒收。
 

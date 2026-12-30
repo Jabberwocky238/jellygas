@@ -1,27 +1,28 @@
 //! `.j8c`: bytecode as bytes.
 //!
 //! ```text
-//! file     = "j8c\0" version:u8 memory:uint count:uint function*
+//! file     = "j8c\0" version:u8 memory:uint count:uint record* count:uint function*
+//! record   = name:(uint bytes) count:uint type*
 //! function = name:(uint bytes) params:uint result:type count:uint type* count:uint insn* count:uint handler*
 //! handler  = from:uint to:uint target:uint register:uint
-//! type     = 0 bool | 1 i32 | 2 i64 | 3 f32 | 4 f64
+//! type     = 0 bool | 1 i32 | 2 i64 | 3 f32 | 4 f64 | 5 ref
 //! insn     = number:u8 operand*           numbers and operands: `Kind`
-//! operand  = register, function, offset:uint | target:int, from the instruction itself
-//!          | constant: a byte of a bool, an int of an integer, the bytes of a float, lowest first
+//! operand  = register, function, offset, record, field:uint | target:int, from the instruction itself
+//!          | constant: a byte of a bool, an int of an integer, the bytes of a float, lowest first, nothing of a ref
 //!          | arguments: count:uint register*
 //! uint     = LEB128, 7 bits a byte, lowest first; int = a uint of 2n, or -2n - 1 of a negative n
 //! ```
 //!
 //! A module has exactly one such form: what differs from it, as a number with needless bytes, is no file.
 
-use crate::bytecode::{Function, Handler, Insn, Module};
+use crate::bytecode::{Function, Handler, Insn, Module, Record};
 use crate::bytecode::{Kind, Operand, Shape};
 use crate::check::Unsound;
 use crate::op::Rep;
 
 const MAGIC: &[u8; 4] = b"j8c\0";
 const VERSION: u8 = 1;
-const TYPES: [Rep; 5] = [Rep::Bool, Rep::I32, Rep::I64, Rep::F32, Rep::F64];
+const TYPES: [Rep; 6] = [Rep::Bool, Rep::I32, Rep::I64, Rep::F32, Rep::F64, Rep::Word];
 
 /// Why bytes are no `.j8c`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +79,13 @@ impl Module {
         let mut out = MAGIC.to_vec();
         out.push(VERSION);
         uint(&mut out, self.memory.into());
+        uint(&mut out, self.records.len() as u64);
+        for k in &self.records {
+            uint(&mut out, k.name.len() as u64);
+            out.extend(k.name.as_bytes());
+            uint(&mut out, k.fields.len() as u64);
+            out.extend(k.fields.iter().map(|&t| type_number(t)));
+        }
         uint(&mut out, self.functions.len() as u64);
         for f in &self.functions {
             uint(&mut out, f.name.len() as u64);
@@ -130,6 +138,7 @@ fn insn(out: &mut Vec<u8>, f: &Function, pc: i64, i: &Insn) {
                 uint(out, r.into());
             }
             Operand::Constant(x) => match ty {
+                Rep::Word => {}
                 Rep::Bool => out.push(x as u8),
                 Rep::I32 => int(out, (x as u32).cast_signed().into()),
                 Rep::F32 => out.extend((x as u32).to_le_bytes()),
@@ -203,12 +212,16 @@ impl Reader<'_> {
     }
 
     fn module(&mut self) -> Option<Module> {
-        Some(Module { memory: self.small()?, functions: self.many(|r, _| r.function())? })
+        Some(Module { memory: self.small()?, records: self.many(|r, _| Some(Record { name: r.name()?, fields: r.many(|r, _| r.ty())? }))?, functions: self.many(|r, _| r.function())? })
+    }
+
+    fn name(&mut self) -> Option<String> {
+        let n = self.small()?;
+        core::str::from_utf8(self.take(n)?).ok().map(Into::into)
     }
 
     fn function(&mut self) -> Option<Function> {
-        let n = self.small()?;
-        let name = core::str::from_utf8(self.take(n)?).ok()?.into();
+        let name = self.name()?;
         let (params, result) = (self.small()?, self.ty()?);
         let registers = self.many(|r, _| r.ty())?;
         let code = self.many(|r, pc| r.insn(&registers, pc))?;
@@ -228,6 +241,7 @@ impl Reader<'_> {
                     Operand::Register(r)
                 }
                 Shape::Constant => Operand::Constant(match ty {
+                    Rep::Word => 0,
                     Rep::Bool => self.byte()?.into(),
                     Rep::I32 => u64::from(i32::try_from(self.int()?).ok()?.cast_unsigned()),
                     Rep::F32 => u32::from_le_bytes(self.take(4)?.try_into().ok()?).into(),
@@ -235,7 +249,7 @@ impl Reader<'_> {
                     _ => self.int()?.cast_unsigned(),
                 }),
                 Shape::Target => Operand::Number(u32::try_from(self.int()?.checked_add(pc.into())?).ok()?),
-                Shape::Offset | Shape::Function => Operand::Number(self.small()?),
+                Shape::Offset | Shape::Function | Shape::Record | Shape::Field => Operand::Number(self.small()?),
                 Shape::Arguments => Operand::Arguments(self.many(|r, _| r.small())?),
             });
         }

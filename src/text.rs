@@ -3,6 +3,8 @@
 //! ```text
 //! memory 65536                     ; bytes; none when it is left out
 //!
+//! record point(i64, ref)           ; what an object of it has
+//!
 //! fn sum(r0: i32) -> i32 {         ; a name that is no word is quoted: "a b"
 //!   reg r1, r2: i32                ; the other registers, in order
 //!   reg r3: bool
@@ -18,13 +20,13 @@
 //! }
 //! ```
 //!
-//! A line is one of these; `;` starts a comment. Constants are written as the register's type is: `-5` or `0xff`, `true`, `0.1`, `inf`, `nan`, or the bits
+//! A line is one of these; `;` starts a comment. Constants are written as the register's type is: `-5` or `0xff`, `true`, `0.1`, `inf`, `null`, `nan`, or the bits
 //! of another NaN: `nan.0x7ff8000000000001`.
 
 use core::fmt::Write;
 use std::collections::BTreeMap;
 
-use crate::bytecode::{Function, Handler, Insn, Module, R};
+use crate::bytecode::{Function, Handler, Insn, Module, R, Record};
 use crate::bytecode::{Kind, Operand, Shape};
 use crate::check::Unsound;
 use crate::op::Rep;
@@ -58,8 +60,12 @@ impl core::fmt::Display for Module {
         if self.memory != 0 {
             writeln!(f, "memory {}", self.memory)?;
         }
+        for k in &self.records {
+            let fields: Vec<_> = k.fields.iter().map(|t| t.name()).collect();
+            writeln!(f, "record {}({})", quoted(&k.name), fields.join(", "))?;
+        }
         for (i, function) in self.functions.iter().enumerate() {
-            if i != 0 || self.memory != 0 {
+            if i != 0 || self.memory != 0 || !self.records.is_empty() {
                 writeln!(f)?;
             }
             self.function_text(function, f)?;
@@ -108,6 +114,7 @@ impl Module {
                     }
                     (Shape::Target, Operand::Number(t)) => format!("L{t}"),
                     (Shape::Function, Operand::Number(g)) => quoted(&self.functions[g as usize].name),
+                    (Shape::Record, Operand::Number(k)) => quoted(&self.records[k as usize].name),
                     (_, Operand::Number(n)) => n.to_string(),
                 };
                 write!(line, "{sep}{text}")?;
@@ -137,6 +144,7 @@ fn quoted(name: &str) -> String {
 pub(crate) fn constant(ty: Rep, x: u64) -> String {
     let nan = |canonical| if canonical { "nan".into() } else { format!("nan.{x:#x}") };
     match ty {
+        Rep::Word => "null".into(),
         Rep::Bool => (x != 0).to_string(),
         Rep::I32 => (x as u32).cast_signed().to_string(),
         Rep::F32 if f32::from_bits(x as u32).is_nan() => nan(x as u32 == NAN32),
@@ -166,6 +174,7 @@ impl Rep {
         }
         let number = |inf_or_nan: bool| inf_or_nan || text.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit());
         match self {
+            Self::Word => (text == "null").then_some(0),
             Self::Bool => text.parse::<bool>().ok().map(u64::from),
             Self::I32 => integer(text, 32),
             Self::I64 => integer(text, 64),
@@ -177,7 +186,7 @@ impl Rep {
     }
 
     fn from_name(name: &str) -> Option<Self> {
-        [Self::Bool, Self::I32, Self::I64, Self::F32, Self::F64].into_iter().find(|r| r.name() == name)
+        [Self::Bool, Self::I32, Self::I64, Self::F32, Self::F64, Self::Word].into_iter().find(|r| r.name() == name)
     }
 }
 
@@ -353,7 +362,7 @@ impl Head {
         Ok(Handler { from, to, target, register })
     }
 
-    fn insn(&self, line: &mut Line, functions: &BTreeMap<String, u32>) -> Read<Insn> {
+    fn insn(&self, line: &mut Line, functions: &BTreeMap<String, u32>, records: &[Record]) -> Read<Insn> {
         let name = line.word("an instruction")?;
         let kind = Kind::from_name(&name).ok_or_else(|| format!("there is no instruction `{name}`"))?;
         let mut ty = Rep::None;
@@ -385,7 +394,12 @@ impl Head {
                     let name = line.name()?;
                     Operand::Number(*functions.get(&name).ok_or_else(|| format!("there is no function `{name}`"))?)
                 }
-                Shape::Offset | Shape::Arguments => {
+                Shape::Record => {
+                    let name = line.name()?;
+                    let i = records.iter().position(|k| k.name == name).ok_or_else(|| format!("there is no record `{name}`"))?;
+                    Operand::Number(u32::try_from(i).map_err(|e| e.to_string())?)
+                }
+                Shape::Offset | Shape::Field | Shape::Arguments => {
                     let w = line.word("an offset")?;
                     Operand::Number(Rep::I32.parse(&w).filter(|_| !w.starts_with('-')).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("`{w}` is no offset"))?)
                 }
@@ -403,7 +417,7 @@ impl Module {
         let mut heads: Vec<(usize, Head)> = Vec::new();
         let mut open: Option<(usize, Head)> = None;
         for (line, text) in (1..).zip(text.lines()) {
-            Self::line(text, line, &mut module.memory, &mut open, &mut heads).map_err(|why| BadText { line, why })?;
+            Self::line(text, line, &mut module, &mut open, &mut heads).map_err(|why| BadText { line, why })?;
         }
         if let Some((line, _)) = open {
             return Err(BadText { line, why: "the function has no end".into() });
@@ -414,7 +428,7 @@ impl Module {
             let mut code = Vec::new();
             let mut from = Vec::new();
             for (line, mut tokens) in core::mem::take(&mut head.code) {
-                code.push(head.insn(&mut tokens, &names).map_err(|why| BadText { line, why })?);
+                code.push(head.insn(&mut tokens, &names, &module.records).map_err(|why| BadText { line, why })?);
                 from.push(line);
             }
             let mut handlers = Vec::new();
@@ -434,7 +448,7 @@ impl Module {
         BadText { line: e.pc.map_or(*at, |pc| code[pc as usize]), why: e.why.clone() }
     }
 
-    fn line(text: &str, number: usize, memory: &mut u32, open: &mut Option<(usize, Head)>, heads: &mut Vec<(usize, Head)>) -> Read<()> {
+    fn line(text: &str, number: usize, module: &mut Self, open: &mut Option<(usize, Head)>, heads: &mut Vec<(usize, Head)>) -> Read<()> {
         let tokens = Token::all(text)?;
         let mut line = Line { tokens: tokens.clone().into_iter() };
         match (&tokens[..], open.as_mut()) {
@@ -442,13 +456,29 @@ impl Module {
             ([Token::Word(w), ..], None) if w == "memory" => {
                 line.tokens.next();
                 let n = line.word("a number of bytes")?;
-                *memory = n.parse().map_err(|_| format!("`{n}` is no number of bytes"))?;
+                module.memory = n.parse().map_err(|_| format!("`{n}` is no number of bytes"))?;
+            }
+            ([Token::Word(w), ..], None) if w == "record" => {
+                line.tokens.next();
+                let name = line.name()?;
+                if module.records.iter().any(|k| k.name == name) {
+                    return Err("there are two records of that name".into());
+                }
+                line.want("(")?;
+                let mut fields = Vec::new();
+                while !line.is(")") {
+                    if !fields.is_empty() {
+                        line.want(",")?;
+                    }
+                    fields.push(line.ty()?);
+                }
+                module.records.push(Record { name, fields });
             }
             ([Token::Word(w), ..], None) if w == "fn" => {
                 line.tokens.next();
                 *open = Some((number, Head::new(&mut line)?));
             }
-            (_, None) => return Err("neither a function nor a memory".into()),
+            (_, None) => return Err("neither a function, a record nor a memory".into()),
             ([Token::Mark("}")], Some(_)) => {
                 heads.extend(open.take());
                 return Ok(());
