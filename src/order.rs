@@ -1,6 +1,7 @@
 //! The blocks that are reached, in an order, and which dominate which.
 
-use crate::{B, Graph, Language};
+use crate::graph::{Graph, Language};
+use crate::op::B;
 
 pub(crate) struct Order {
     /// The blocks that are reached, each before what it dominates.

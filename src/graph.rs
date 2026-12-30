@@ -2,14 +2,15 @@
 
 use core::fmt::{Debug, Write};
 
-use crate::{B, Fs, Node, Op, Rep, V};
+use crate::frame::Frame;
+use crate::op::{self, B, Fs, Node, Op, Rep, V};
 
 /// What the engine leaves to the language it compiles.
 pub trait Language {
     /// Operations of its own.
     type Node: Node + Clone + Debug;
     /// Names a function of the interpreter.
-    type Func: Clone + Debug;
+    type Func: Clone + Debug + PartialEq;
     /// What an object is besides its fields.
     type Object: Clone + Debug;
 }
@@ -57,20 +58,11 @@ pub struct Object<O> {
     pub fields: Vec<Slot>,
 }
 
-/// A frame of the interpreter.
-#[derive(Clone, Debug)]
-pub struct Frame<F> {
-    pub func: F,
-    /// The instruction to go on at.
-    pub pc: u32,
-    pub slots: Vec<Slot>,
-}
-
 /// What the interpreter goes on with.
 #[derive(Debug)]
 pub struct FrameState<L: Language> {
-    /// Outermost first.
-    pub frames: Vec<Frame<L::Func>>,
+    /// Outermost first. One that has called the next goes on after that call.
+    pub frames: Vec<Frame<L::Func, Vec<Slot>>>,
     pub objects: Vec<Object<L::Object>>,
     /// Stores compiled code has put off: address, offset and value.
     pub writes: Vec<(V, i32, Slot)>,
@@ -142,18 +134,14 @@ impl<L: Language> Default for Graph<L> {
 impl<L: Language> Graph<L> {
     pub const ENTRY: B = 0;
 
-    pub(crate) fn index(n: usize) -> u32 {
-        u32::try_from(n).expect("fewer than 2^32 of anything in a graph")
-    }
-
     pub fn add_block(&mut self) -> B {
         self.blocks.push(Block::default());
-        Self::index(self.blocks.len() - 1)
+        op::index(self.blocks.len() - 1)
     }
 
     pub fn add_state(&mut self, s: FrameState<L>) -> Fs {
         self.states.push(s);
-        Self::index(self.states.len() - 1)
+        op::index(self.states.len() - 1)
     }
 
     pub fn add_loop(&mut self, l: Loop) {
@@ -162,7 +150,7 @@ impl<L: Language> Graph<L> {
 
     /// Adds an instruction at the end of `b`. A jump or a branch makes `b` a predecessor of where it goes.
     pub fn push(&mut self, b: B, op: Op<L::Node>, rep: Rep) -> V {
-        let v = Self::index(self.insts.len());
+        let v = op::index(self.insts.len());
         for s in op.successors() {
             self.blocks[s as usize].preds.push(b);
         }
@@ -173,7 +161,7 @@ impl<L: Language> Graph<L> {
 
     /// Adds a phi to `b`, before what is no phi. Its inputs may come later (`phi_mut`): those of a loop are not known at its head.
     pub fn push_phi(&mut self, b: B, inputs: Vec<V>, rep: Rep) -> V {
-        let v = Self::index(self.insts.len());
+        let v = op::index(self.insts.len());
         self.insts.push(Inst { op: Op::Phi(inputs), rep, block: b });
         let insts = &mut self.blocks[b as usize].insts;
         let at = insts.iter().position(|&i| !matches!(self.insts[i as usize].op, Op::Phi(_))).unwrap_or(insts.len());

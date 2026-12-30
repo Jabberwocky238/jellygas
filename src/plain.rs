@@ -1,12 +1,14 @@
 //! The engine's bytecode as a language of its builder. Everything in it is an operation of the engine, so it has no nodes.
 
-use core::mem::offset_of;
-
-use crate::machine::Shared;
-use crate::{Access, Binary, Compare, Context, Convert, Flow, Function, Here, Insn, Language, Module, Node, Op, R, Rep, Source, Step, V};
+use crate::build::Here;
+use crate::bytecode::{Function, Insn, Module, R};
+use crate::engine::Link;
+use crate::graph::Language;
+use crate::op::{Access, Binary, Compare, Convert, Node, Op, Rep, V};
+use crate::source::{Flow, Source, Step};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum NoNode {}
+pub enum NoNode {}
 
 impl Node for NoNode {
     fn operands(&self, _: &mut dyn FnMut(V)) {
@@ -19,7 +21,7 @@ impl Node for NoNode {
 }
 
 #[derive(Debug)]
-pub(crate) struct Plain;
+pub struct Plain;
 
 impl Language for Plain {
     type Node = NoNode;
@@ -28,31 +30,28 @@ impl Language for Plain {
 }
 
 /// A function to compile and what of the machine its code reads.
-pub(crate) struct PlainFunction<'m> {
-    pub(crate) module: &'m Module,
-    pub(crate) index: u32,
+#[derive(Clone, Copy, Debug)]
+pub struct PlainFunction<'m> {
+    module: &'m Module,
+    index: u32,
     /// The address of the memory.
-    pub(crate) memory: usize,
-    /// Of `extern "C" fn(*mut Shared, function) -> word`, which takes its arguments from the context's values.
-    pub(crate) call: usize,
+    memory: usize,
+    link: Link,
 }
 
 type Cursor<'h, 'm> = Here<'h, PlainFunction<'m>>;
 
-const WORD: Access = Access { bytes: 8, signed: false, anywhere: false };
+impl<'m> PlainFunction<'m> {
+    pub(crate) fn new(module: &'m Module, index: u32, memory: usize, link: Link) -> Self {
+        Self { module, index, memory, link }
+    }
 
-impl PlainFunction<'_> {
     fn function(&self) -> &Function {
         &self.module.functions[self.index as usize]
     }
 
     fn ty(&self, r: R) -> Rep {
         self.function().registers[usize::from(r)]
-    }
-
-    /// Where the `i`-th argument or register is given.
-    fn value_offset(i: usize) -> Result<i32, String> {
-        if i < Context::VALUES { i32::try_from(offset_of!(Context, values) + 8 * i).map_err(|e| e.to_string()) } else { Err("too many registers to enter with".into()) }
     }
 
     /// The address of an access; it goes back, to trap, when a byte of it is outside.
@@ -95,29 +94,18 @@ impl PlainFunction<'_> {
         h.push(Op::Binary(op, a, b), ty)
     }
 
-    fn call(&self, h: &mut Cursor<'_, '_>, d: R, f: u32, args: &[R]) -> Result<(), String> {
-        let cx = h.push(Op::Param(0), Rep::I64);
-        for (i, &a) in args.iter().enumerate() {
-            let mut x = h.get(a.into());
-            if self.ty(a) != Rep::I64 {
-                x = h.push(Op::Convert(Convert::Bits, x), Rep::I64);
+    /// The registers from `from` on that somebody reads are 0.
+    fn zeros(&self, h: &mut Cursor<'_, '_>, from: usize) {
+        for (r, &ty) in self.function().registers.iter().enumerate().skip(from) {
+            if h.is_live(r) {
+                let zero = h.push(Op::Bits(0), ty);
+                h.set(r, zero);
             }
-            h.push(Op::Store(WORD, cx, Self::value_offset(i)?, x), Rep::None);
         }
-        let (code, f) = (h.push(Op::Bits(self.call as u64), Rep::I64), h.push(Op::Bits(f.into()), Rep::I64));
-        let x = h.push(Op::Call(code, vec![cx, f]), self.ty(d));
-        h.set(d.into(), x);
-        // It has run: what goes on after a trap finds it noted there
-        let fs = h.state_after();
-        let trap = h.push(Op::Load(WORD, cx, i32::try_from(offset_of!(Shared, trap)).map_err(|e| e.to_string())?), Rep::I64);
-        let none = h.push(Op::Bits(0), Rep::I64);
-        let fine = h.push(Op::Compare(Compare::Eq, trap, none), Rep::Bool);
-        h.push(Op::Check(fine, true, fs), Rep::None);
-        Ok(())
     }
 }
 
-impl Source for PlainFunction<'_> {
+impl<'m> Source for PlainFunction<'m> {
     type Language = Plain;
     type Fact = core::convert::Infallible;
 
@@ -136,35 +124,38 @@ impl Source for PlainFunction<'_> {
     fn step(&self, pc: u32) -> Step {
         let i = &self.function().code[pc as usize];
         let (targets, seldom) = if matches!(i, Insn::Guard(..) | Insn::Try(..)) { (None, i.target()) } else { (i.target(), None) };
+        let caught = self.function().handler(pc).filter(|_| matches!(i, Insn::Call(..) | Insn::Throw(_))).map(|h| h.target);
         Step {
             reads: i.reads().map(usize::from).collect(),
             writes: i.result().map(usize::from).into_iter().collect(),
             targets: targets.into_iter().collect(),
-            seldom: seldom.into_iter().collect(),
+            seldom: seldom.into_iter().chain(caught).collect(),
             next: i.goes_on(),
         }
     }
 
-    fn enter(&self, h: &mut Cursor<'_, '_>) -> Result<(), String> {
+    fn enter(&self, h: &mut Cursor<'_, 'm>) -> Result<(), String> {
         let f = self.function();
         let given = if h.pc() == 0 { usize::from(f.params) } else { f.registers.len() };
-        let cx = h.push(Op::Param(0), Rep::I64);
-        for (r, &ty) in f.registers.iter().enumerate() {
-            if !h.is_live(r) {
-                continue;
+        for (r, &ty) in f.registers.iter().enumerate().take(given) {
+            if h.is_live(r) {
+                let v = self.link.given(h, r, ty)?;
+                h.set(r, v);
             }
-            let v = if r < given {
-                let word = h.push(Op::Load(WORD, cx, Self::value_offset(r)?), Rep::I64);
-                if ty == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), ty) }
-            } else {
-                h.push(Op::Bits(0), ty)
-            };
-            h.set(r, v);
         }
+        self.zeros(h, given);
         Ok(())
     }
 
-    fn translate(&self, h: &mut Cursor<'_, '_>) -> Result<Flow, String> {
+    fn enter_inlined(&self, h: &mut Cursor<'_, 'm>, args: &[V]) -> Result<(), String> {
+        for (r, &v) in args.iter().enumerate() {
+            h.set(r, v);
+        }
+        self.zeros(h, args.len());
+        Ok(())
+    }
+
+    fn translate(&self, h: &mut Cursor<'_, 'm>) -> Result<Flow<Self>, String> {
         let insn = &self.function().code[h.pc() as usize];
         let (d, v) = match *insn {
             Insn::Const(d, x) => (d, h.push(Op::Bits(x), self.ty(d))),
@@ -202,14 +193,16 @@ impl Source for PlainFunction<'_> {
                 return Ok(Flow::Next);
             }
             Insn::Call(d, f, ref args) => {
-                self.call(h, d, f, args)?;
-                return Ok(Flow::Next);
+                let args: Vec<V> = args.iter().map(|&a| h.get(a.into())).collect();
+                let callee = Self { index: f, ..*self };
+                if h.may_inline(&callee) {
+                    self.link.room(h);
+                    return Ok(Flow::Inline { callee, args, ret: d.into() });
+                }
+                (d, self.link.call(h, f, &args, self.ty(d))?)
             }
-            Insn::Return(a) => {
-                h.push(Op::Return(h.get(a.into())), Rep::None);
-                return Ok(Flow::End);
-            }
-            Insn::Trap => {
+            Insn::Return(a) => return Ok(Flow::Return(h.get(a.into()))),
+            Insn::Trap | Insn::Throw(_) => {
                 let fs = h.state();
                 h.push(Op::Deopt(fs), Rep::None);
                 return Ok(Flow::End);

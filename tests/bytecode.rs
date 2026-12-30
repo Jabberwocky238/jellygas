@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jellygas::{Backend, BadFile, Binary, Compare, Convert, Function, Insn, Isa, Machine, Module, Overflowing, R, Rep, Trap, Unary, same};
+use jellygas::{After, Backend, BadFile, Binary, Compare, Convert, Engine, Function, Handler, Insn, Isa, Module, Overflowing, Policy, Program, R, Rep, Trap, Unary, same};
 
 /// `;! function(arguments) fuel n = result exits n`
 struct Says {
@@ -78,19 +78,35 @@ enum By {
     Loops,
     /// Every other function is compiled.
     Both,
+    /// What is hot is compiled, while it runs.
+    Hot,
 }
 
-fn machine(module: &Module, by: By, backend: &Backend, name: &str) -> Machine {
-    let mut m = Machine::new(module.clone()).expect("a sound module");
+/// Compiles by itself or not.
+struct Tier(Option<u32>);
+
+impl Policy for Tier {
+    fn heat(&self) -> Option<u32> {
+        self.0
+    }
+}
+
+type Machine<'b> = Engine<'b, Program, Tier>;
+
+const EVERY: [By; 5] = [By::Interpreter, By::MachineCode, By::Loops, By::Both, By::Hot];
+
+fn machine<'b>(module: &Module, by: By, backend: &'b Backend, name: &str) -> Machine<'b> {
+    let tier = Tier((by == By::Hot).then_some(5));
+    let m = Engine::new(Program::new(module.clone()).expect("a sound module"), backend, tier).expect("an engine");
     for (f, function) in (0..).zip(&module.functions) {
         let heads: Vec<u32> = match by {
-            By::Interpreter => Vec::new(),
+            By::Interpreter | By::Hot => Vec::new(),
             By::Both if f % 2 == 0 => Vec::new(),
             By::MachineCode | By::Both => vec![0],
             By::Loops => (0..).zip(&function.code).filter_map(|(pc, i)| i.target().filter(|&t| t <= pc && t != 0)).collect(),
         };
         for pc in heads {
-            m.compile(backend, f, pc).unwrap_or_else(|e| panic!("{name}: {} at {pc}: {e}", function.name));
+            m.compile(f, pc).unwrap_or_else(|e| panic!("{name}: {} at {pc}: {e}", function.name));
         }
     }
     m
@@ -103,7 +119,7 @@ fn what_a_fixture_says_is_what_it_gives_interpreted_and_compiled() {
         let name = path.display().to_string();
         for says in says {
             let mut before: Option<(i64, Vec<u8>)> = None;
-            for by in [By::Interpreter, By::MachineCode, By::Loops, By::Both] {
+            for by in EVERY {
                 let mut m = machine(&module, by, &backend, &name);
                 let got = m.run(says.f, &says.args, says.fuel);
                 let ty = module.functions[says.f as usize].result;
@@ -116,7 +132,7 @@ fn what_a_fixture_says_is_what_it_gives_interpreted_and_compiled() {
                 if let (By::MachineCode, Some(n)) = (by, says.exits) {
                     assert_eq!(m.exits(), n, "{name}: {}", says.line);
                 }
-                let after = (m.fuel(), m.memory().iter().map(core::cell::Cell::get).collect());
+                let after = (m.fuel(), m.interpreter().memory().iter().map(core::cell::Cell::get).collect());
                 if let Some(before) = &before {
                     assert!(*before == after, "{name}: {} by {by:?} leaves {} fuel, not {}, or another memory", says.line, after.0, before.0);
                 }
@@ -177,6 +193,11 @@ fn text_that_is_none_is_refused_where_it_is_wrong() {
         (f("load8 r0, r0, -1\nret r0"), 2, "no offset"),
         (f("call r0, g, r0\nret r0"), 2, "no function `g`"),
         (f("call r0, f\nret r0"), 2, "takes 1 arguments, not 0"),
+        (f("throw r0\nret r0"), 2, "r0 is i32, not i64"),
+        (f("reg r1: i64\na:\nret r0\nb:\ncatch a, b, b, r1"), 1, "a catch without"),
+        (f("reg r1: i64\na:\nret r0\nb:\ncatch b, a, a, r1"), 1, "a catch without"),
+        (f("a:\nret r0\nb:\ncatch a, b, a, r0"), 1, "a catch without"),
+        (f("a:\nret r0\ncatch a, c, a, r0"), 4, "no label `c`"),
         (f("ret r0 !"), 2, "what is `!`?"),
     ];
     for (text, line, why) in cases {
@@ -216,11 +237,11 @@ fn bytes_that_are_none_are_refused_and_what_is_taken_has_one_form() {
 
 #[test]
 fn an_unsound_module_has_no_file() {
-    let f = |code| Module { memory: 0, functions: vec![Function { name: "f".into(), registers: vec![Rep::I32], params: 0, result: Rep::I32, code }] };
+    let f = |code| Module { memory: 0, functions: vec![Function { name: "f".into(), registers: vec![Rep::I32], params: 0, result: Rep::I32, code, handlers: Vec::new() }] };
     assert!(f(vec![Insn::Return(0)]).encode().is_ok());
     for code in [vec![], vec![Insn::Const(0, 1 << 32), Insn::Return(0)], vec![Insn::Jump(1)], vec![Insn::Return(1)], vec![Insn::Const(0, 1)]] {
         let m = f(code);
-        assert!(m.encode().is_err() && Machine::new(m).is_err());
+        assert!(m.encode().is_err() && Program::new(m).is_err());
     }
 }
 
@@ -279,6 +300,7 @@ fn insn(r: &mut Random, functions: u32, len: usize) -> Insn {
     match reg(Rep::Bool) as usize + reg(Rep::I32) as usize * 7 + reg(Rep::F64) as usize * 13 {
         k if k % 29 == 0 => Insn::Return(reg(Rep::I64)),
         k if k % 31 == 1 => Insn::Jump(target),
+        k if k % 37 == 2 => Insn::Throw(reg(Rep::I64)),
         _ => match r.below(20) {
             0..=2 => Insn::Const(register(r, any), constant(r, any)),
             3 => Insn::Move(register(r, any), register(r, any)),
@@ -287,8 +309,7 @@ fn insn(r: &mut Random, functions: u32, len: usize) -> Insn {
             7 | 8 => Insn::Binary(r.of(&[DivU, Rem, RemU, And, Or, Xor, Shl, Shr, ShrU, Rotl, Rotr]), register(r, integer), register(r, integer), register(r, integer)),
             9 => Insn::Binary(CopySign, register(r, float), register(r, float), register(r, float)),
             10 => {
-                // There is no machine code for the product of i64s that may not fit
-                let (op, ty) = r.of(&[(Overflowing::Add, integer), (Overflowing::Sub, integer), (Overflowing::Mul, Rep::I32)]);
+                let (op, ty) = r.of(&[(Overflowing::Add, integer), (Overflowing::Sub, integer), (Overflowing::Mul, integer)]);
                 Insn::Try(op, register(r, ty), register(r, ty), register(r, ty), target)
             }
             11 => Insn::Unary(r.of(&[Unary::Neg, Unary::Abs]), register(r, number), register(r, number)),
@@ -340,7 +361,13 @@ fn program(r: &mut Random) -> Module {
             let mut code: Vec<Insn> = (1..len).map(|_| insn(r, i, len)).collect();
             code.push(Insn::Return(register(r, Rep::I64)));
             let registers = (0..EACH).flat_map(|_| TYPES).collect();
-            Function { name: format!("f{i}"), registers, params: 5, result: Rep::I64, code }
+            let at = |r: &mut Random| u32::try_from(r.below(len)).expect("a short function");
+            let handler = |r: &mut Random| {
+                let (from, target) = (at(r), at(r));
+                Handler { from, to: from + 1 + u32::try_from(r.below(len - from as usize)).expect("a short function"), target, register: register(r, Rep::I64) }
+            };
+            let handlers = (0..r.below(3)).map(|_| handler(r)).collect();
+            Function { name: format!("f{i}"), registers, params: 5, result: Rep::I64, code, handlers }
         })
         .collect();
     Module { memory: 128, functions }
@@ -396,13 +423,13 @@ impl Seen {
         assert_eq!(Module::parse(&text).as_ref(), Ok(&module), "{text}");
         assert_eq!(Module::decode(&module.encode().expect("a sound module")).as_ref(), Ok(&module), "{text}");
         let name = format!("program {n}\n{text}");
-        let mut machines: Vec<(By, Machine)> = [By::Interpreter, By::MachineCode, By::Loops, By::Both].map(|by| (by, machine(&module, by, backend, &name))).into();
+        let mut machines: Vec<(By, Machine<'_>)> = EVERY.map(|by| (by, machine(&module, by, backend, &name))).into();
         for _ in 0..4 {
             let args: Vec<u64> = TYPES.iter().map(|&t| constant(&mut r, t)).collect();
             let mut want = None;
             for (by, m) in &mut machines {
                 let got = m.run(2, &args, 200);
-                let all = (got, m.fuel(), m.memory().iter().map(core::cell::Cell::get).collect::<Vec<_>>());
+                let all = (got, m.fuel(), m.interpreter().memory().iter().map(core::cell::Cell::get).collect::<Vec<_>>());
                 match &want {
                     None => {
                         self.ends += usize::from(got.is_ok());
@@ -416,4 +443,18 @@ impl Seen {
         self.exits += machines[1].1.exits();
         self.loops += machines[2].1.exits();
     }
+}
+
+#[test]
+fn what_is_hot_is_compiled_while_it_runs_and_nothing_else() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/j8s/calls.j8s")).expect("the fixture");
+    let module = Module::parse(&text).expect("a module");
+    let backend = Isa::default().backend();
+    let fib = module.function("fib").expect("it is there");
+    let mut m = Engine::new(Program::new(module.clone()).expect("sound"), &backend, After(100)).expect("an engine");
+    assert_eq!((m.run(fib, &[5], i64::MAX), m.compiled()), (Ok(5), 0));
+    assert_eq!((m.run(fib, &[20], i64::MAX), m.compiled()), (Ok(6765), 1));
+    let mut m = machine(&module, By::Interpreter, &backend, "calls");
+    assert_eq!((m.run(fib, &[20], i64::MAX), m.compiled()), (Ok(6765), 0));
+    assert!(m.compile(fib, 1000).is_err());
 }

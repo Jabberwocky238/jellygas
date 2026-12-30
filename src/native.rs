@@ -11,9 +11,10 @@ use mliruno::format::{Dialect, Dialects};
 use mliruno::pass::{Canonicalize, CommonSubexpressionElimination, LoopHoist, P64, PassCx, PassManager};
 use mliruno::target::CodeBlock;
 
+use crate::graph::{Graph, Language};
 use crate::lower::Lower;
+use crate::lower::{Exit, Host};
 use crate::unit::Unit;
-use crate::{Exit, Graph, Host, Language};
 
 /// Heads of innermost loops are aligned to a fetch block, unless that takes more padding than this.
 const LOOP_ALIGN: usize = 16;

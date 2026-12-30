@@ -122,7 +122,7 @@ impl Code {
 
 fn state(g: &mut G, slots: &[V]) -> Fs {
     let slots = slots.iter().map(|&v| Slot::Value(v)).collect();
-    g.add_state(FrameState { frames: vec![Frame { func: (), pc: 0, slots }], ..FrameState::default() })
+    g.add_state(FrameState { frames: vec![Frame { func: (), pc: 0, ret: None, slots }], ..FrameState::default() })
 }
 
 const REPS: [Rep; 4] = [Rep::I32, Rep::I64, Rep::F32, Rep::F64];
@@ -386,7 +386,7 @@ fn conversions() {
 #[test]
 fn arithmetic_that_does_not_fit_goes_back_and_the_rest_does_not() {
     use Overflowing::{Add, Mul, Sub};
-    for (op, rep) in [(Add, Rep::I32), (Sub, Rep::I32), (Mul, Rep::I32), (Add, Rep::I64), (Sub, Rep::I64)] {
+    for (op, rep) in [(Add, Rep::I32), (Sub, Rep::I32), (Mul, Rep::I32), (Add, Rep::I64), (Sub, Rep::I64), (Mul, Rep::I64)] {
         let mut g = G::default();
         let (a, b) = (g.push(0, Op::Param(1), rep), g.push(0, Op::Param(2), rep));
         let fs = state(&mut g, &[b, a]);
@@ -405,7 +405,12 @@ fn arithmetic_that_does_not_fit_goes_back_and_the_rest_does_not() {
                     r.map(|r| u64::from(r.cast_unsigned()))
                 } else {
                     let (p, q) = (p.cast_signed(), q.cast_signed());
-                    if op == Add { p.checked_add(q) } else { p.checked_sub(q) }.map(i64::cast_unsigned)
+                    let r = match op {
+                        Add => p.checked_add(q),
+                        Sub => p.checked_sub(q),
+                        Mul => p.checked_mul(q),
+                    };
+                    r.map(i64::cast_unsigned)
                 };
                 code.cx.exit = 0;
                 let got = code.run(p, q);
@@ -635,7 +640,7 @@ fn what_there_is_no_code_for_is_refused() {
     assert!(refused(Rep::F64, |a, b, _| Op::Binary(Binary::Rem, a, b)));
     assert!(refused(Rep::F64, |a, b, _| Op::Binary(Binary::Xor, a, b)));
     assert!(refused(Rep::I32, |a, b, _| Op::Binary(Binary::CopySign, a, b)));
-    assert!(refused(Rep::I64, |a, b, fs| Op::Overflowing(Overflowing::Mul, a, b, fs)));
+    assert!(refused(Rep::F64, |a, b, fs| Op::Overflowing(Overflowing::Mul, a, b, fs)));
     assert!(refused(Rep::F32, |a, _, _| Op::Unary(Unary::Clz, a)));
     assert!(refused(Rep::I32, |_, _, _| Op::Param(9)));
     assert!(!refused(Rep::F64, |a, b, _| Op::Binary(Binary::Mul, a, b)));

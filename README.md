@@ -53,35 +53,30 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 
 每个可能退出的点都有一个 `FrameState`：解释器该从哪条指令、带哪些值接着跑。`build` 产生它，`engine` 按它在 `stack` 上恢复帧。
 
-### 文件（目标，还没搬）
+### 文件
 
-现在 `src/` 是平铺的，`engine` 的内容还在 `machine.rs` 里。要搬成：
+`src/` 平铺，不建文件夹。每个文件属于一层，`tests/layers.rs` 查它只引用了上表允许的层、mliruno 只出现在 `backend`：
 
-```
-src/
-  lib.rs            只有模块声明和 pub use
-  frame.rs          Frame、Slot
-  graph/            graph.rs  op.rs  state.rs  order.rs  verify.rs
-  build/            source.rs（trait）  flow.rs（分块、活跃）  walk.rs  merge.rs  inline.rs  heap.rs（虚拟对象、推迟的写入）
-  opt/              pass.rs（trait）  phi.rs  hoist.rs  dead.rs  expand.rs
-  backend/          lower.rs  unit.rs  native.rs  code.rs
-  stack/            stack.rs  layout.rs（trait）  unwind.rs
-  engine/           engine.rs  interpreter.rs（trait）  restore.rs  tier.rs（trait）
-  bytecode/         insn.rs  check.rs  binary.rs  text.rs  eval.rs  source.rs  interpreter.rs
-tests/
-  layers.rs         查每层只用了上表允许的层，mliruno 只在 backend/ 里
-```
+| 层 | 文件 |
+|---|---|
+| `frame` | `frame.rs` |
+| `graph` | `op.rs` `graph.rs` `order.rs` `verify.rs` |
+| `build` | `source.rs`（trait） `flow.rs`（分块、活跃） `build.rs` |
+| `opt` | `opt.rs` `expand.rs` |
+| `backend` | `unit.rs` `lower.rs` `native.rs` `code.rs` |
+| `stack` | `stack.rs` |
+| `engine` | `engine.rs` |
+| `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `plain.rs`（构图） `program.rs`（解释） |
 
-### 核心类型和 trait（目标）
+### 核心类型和 trait
 
 | trait | 在哪层 | 谁实现 | 回答什么 |
 |---|---|---|---|
 | `Language` / `Node` | `graph` | 语言 | 自己的节点、函数名、对象种类；节点有什么副作用 |
 | `Source` / `Fact` | `build` | 语言 | 指令读写什么、跳到哪、怎么变成节点；哪些调用可以内联；事实何时失效 |
-| `Pass` | `opt` | 引擎，语言可加 | 改写一张图 |
-| `Layout` | `stack` | 语言 | 帧有几个寄存器、每个是不是引用、某条指令抛出时去哪 |
-| `Interpreter` | `engine` | 语言 | 从栈顶那一帧接着跑；补建对象、补做写入 |
-| `Policy` | `engine` | 引擎有缺省 | 跑了多少次该编译、退出多少次该重编 |
+| `Layout` | `stack` | 语言 | 帧有几个寄存器、每个是不是引用 |
+| `Interpreter` | `engine` | 语言 | 从栈顶那一帧接着跑；抛出的东西在哪接住 |
+| `Policy` | `engine` | 引擎有缺省 | 跑了多少次该编译 |
 
 | 结构体 | 是什么 |
 |---|---|
@@ -89,7 +84,7 @@ tests/
 | `Graph<L>` | 一个函数的图 |
 | `Stack<C>` | 所有帧，一段连续的字 |
 | `Code` | 装好的机器码和它们的出口 |
-| `Engine<I>` | 拿着栈、机器码、每个函数的图和计数 |
+| `Engine<I, P>` | 拿着栈、机器码、每个函数的图和计数；`I` 是解释器，`P` 是 `Policy` |
 
 ### functable 用在哪（目标）
 
@@ -106,13 +101,13 @@ tests/
 - [x] 经 mliruno 生成机器码（x86-64、AArch64 已测；RV64 没跑过），守卫的出口，预算与轮询
 - [x] 装入、入口和出口表用 mliruno 的 `CodeCache`（`Code`）；引擎里没有平台相关的代码
 - [x] 通用构图（`Graph::build`，语言实现 `Source`）：沿控制流走、合并、循环头、类型变宽后重来、事实的合并与失效、帧状态、从循环头进入
-- [ ] 构图里的内联、没有真正建出来的对象、推迟的写入（图能表示，构图还不会产生）
+- [x] 构图里的内联；一次出口恢复多个帧
+- [ ] 构图里没有真正建出来的对象、推迟的写入（图能表示，构图还不会产生）
 - [x] 执行栈（`Stack`）：帧、寄存器窗口、调用、尾调用、返回、逐帧退栈、给回收器看引用
-- [ ] 执行栈里的异常处理表、热度计数；一次出口恢复多个帧
+- [x] 抛出与接住（跨解释的帧、机器码和内联的帧）；按热度自己编译，循环中途也能换过去
 - [x] 自己的字节码（`.j8c`、`.j8s`），解释执行与机器码对照
-- [ ] 出口之间共用存值的代码；64 位乘法的溢出检查
-- [ ] 机器码的失效、分层与后台编译
-- [ ] 内联
+- [ ] 出口之间共用存值的代码
+- [ ] 机器码的失效、反复退出后重编、后台编译
 - [ ] j8 换用本引擎，删去 `j8ir`
 
 ## 一个函数的路
@@ -127,11 +122,12 @@ tests/
 
 ## 自己的字节码
 
-用来不靠任何语言单独测试引擎，也是 `Source` 和 `Stack` 的第一个使用者。`Machine` 解释它，`Machine::compile` 把函数或循环换成机器码；
+用来不靠任何语言单独测试引擎，也是 `Source` 和 `Stack` 的第一个使用者。`Program` 解释它，`Engine` 把函数或循环换成机器码；
 两种跑法的结果、内存和剩下的燃料都一样。
 
 - 类型属于寄存器，不写在指令上；不是参数的寄存器从 0 开始。
 - 推测是指令的一部分：`guard r, L`、`add.try d, a, b, L` 不成立时去 L，机器码在这里退回解释器。
+- `throw r` 抛一个 i64，`catch from, to, L, r` 接住一段指令和它们调用的函数抛出的东西；陷阱接不住。
 - `.j8s` 是文本，一行一条，`;` 起注释。`Module::parse` 读，`Display` 写。
 - `.j8c` 是二进制，格式见 `src/binary.rs`。一个模块只有一种编码，别的写法一律拒收。
 

@@ -7,6 +7,10 @@ pub type B = u32;
 /// A frame state.
 pub type Fs = u32;
 
+pub(crate) fn index(n: usize) -> u32 {
+    u32::try_from(n).expect("fewer than 2^32 of anything in a graph")
+}
+
 /// What a value is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rep {

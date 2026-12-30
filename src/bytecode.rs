@@ -4,7 +4,7 @@
 //! that are no parameters start as 0. Speculation is in the code itself: `guard` and the `.try` arithmetic name where to go when what nearly always holds
 //! does not; compiled code has no such way and goes back to the interpreter at that instruction.
 
-use crate::{Binary, Compare, Convert, Overflowing, Rep, Unary};
+use crate::op::{Binary, Compare, Convert, Overflowing, Rep, Unary};
 
 /// A register.
 pub type R = u16;
@@ -26,6 +26,25 @@ pub struct Function {
     pub params: u16,
     pub result: Rep,
     pub code: Vec<Insn>,
+    /// The first that has the instruction is the one that catches.
+    pub handlers: Vec<Handler>,
+}
+
+/// What is thrown by the instructions from `from` up to `to`, or by what they call, goes on at `target` with the value in `register`, an `i64`. Catching
+/// takes 1 of the fuel. A trap is not caught.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handler {
+    pub from: u32,
+    pub to: u32,
+    pub target: u32,
+    pub register: R,
+}
+
+impl Function {
+    /// What catches a value thrown at `pc`.
+    pub(crate) fn handler(&self, pc: u32) -> Option<&Handler> {
+        self.handlers.iter().find(|h| (h.from..h.to).contains(&pc))
+    }
 }
 
 /// Registers in the order they are written: the result first. A target is the index of an instruction.
@@ -56,6 +75,8 @@ pub enum Insn {
     Call(R, u32, Vec<R>),
     Return(R),
     Trap,
+    /// Throws an `i64`.
+    Throw(R),
 }
 
 /// Why a run ended without a result.
@@ -68,11 +89,14 @@ pub enum Trap {
     Unreachable,
     OutOfFuel,
     StackOverflow,
+    /// Nobody caught it.
+    Thrown(i64),
 }
 
 impl core::fmt::Display for Trap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Thrown(x) => return write!(f, "thrown {x}"),
             Self::DivideByZero => "divide by zero",
             Self::Overflow => "overflow",
             Self::OutOfBounds => "out of bounds",
@@ -102,6 +126,7 @@ pub(crate) enum Kind {
     Call,
     Return,
     Trap,
+    Throw,
 }
 
 /// What an operand is.
@@ -127,7 +152,7 @@ pub(crate) enum Operand {
 
 impl Kind {
     /// The number of each instruction in a file, which never changes, and its name; ordered by number.
-    pub(crate) const ALL: [(u8, &str, Self); 64] = [
+    pub(crate) const ALL: [(u8, &str, Self); 65] = [
         (0x00, "const", Self::Const),
         (0x01, "mov", Self::Move),
         (0x02, "select", Self::Select),
@@ -138,6 +163,7 @@ impl Kind {
         (0x0c, "call", Self::Call),
         (0x0d, "ret", Self::Return),
         (0x0e, "trap", Self::Trap),
+        (0x0f, "throw", Self::Throw),
         (0x10, "add", Self::Binary(Binary::Add)),
         (0x11, "sub", Self::Binary(Binary::Sub)),
         (0x12, "mul", Self::Binary(Binary::Mul)),
@@ -232,7 +258,7 @@ impl Kind {
             Self::Jump => &[Target],
             Self::If(_) | Self::Guard => &[Register, Target],
             Self::Call => &[Register, Function, Arguments],
-            Self::Return => &[Register],
+            Self::Return | Self::Throw => &[Register],
             Self::Trap => &[],
         }
     }
@@ -259,6 +285,7 @@ impl Insn {
             Self::Call(d, f, ref args) => (Kind::Call, vec![Reg(d), Number(f), Arguments(args.clone())]),
             Self::Return(a) => (Kind::Return, vec![Reg(a)]),
             Self::Trap => (Kind::Trap, Vec::new()),
+            Self::Throw(a) => (Kind::Throw, vec![Reg(a)]),
         }
     }
 
@@ -283,6 +310,7 @@ impl Insn {
             (Kind::Guard, [Some(Reg(c)), Some(Number(t)), None, None]) => Self::Guard(c, t),
             (Kind::Call, [Some(Reg(d)), Some(Number(f)), Some(Arguments(args)), None]) => Self::Call(d, f, args),
             (Kind::Return, [Some(Reg(a)), None, None, None]) => Self::Return(a),
+            (Kind::Throw, [Some(Reg(a)), None, None, None]) => Self::Throw(a),
             (Kind::Trap, [None, None, None, None]) => Self::Trap,
             _ => return None,
         })
@@ -298,13 +326,13 @@ impl Insn {
 
     /// Whether the next instruction can come after it.
     pub fn goes_on(&self) -> bool {
-        !matches!(self, Self::Jump(_) | Self::Return(_) | Self::Trap)
+        !matches!(self, Self::Jump(_) | Self::Return(_) | Self::Trap | Self::Throw(_))
     }
 
     /// The register it writes.
     pub fn result(&self) -> Option<R> {
         match *self {
-            Self::Store(..) | Self::Jump(_) | Self::If(..) | Self::Guard(..) | Self::Return(_) | Self::Trap => None,
+            Self::Store(..) | Self::Jump(_) | Self::If(..) | Self::Guard(..) | Self::Return(_) | Self::Trap | Self::Throw(_) => None,
             _ => self.registers().next(),
         }
     }

@@ -1,7 +1,8 @@
 //! The optimizer.
 
+use crate::graph::{Graph, Language, Loop};
+use crate::op::{B, Effect, Op, V};
 use crate::order::Order;
-use crate::{B, Effect, Graph, Language, Loop, Op, V};
 
 impl<L: Language> Graph<L> {
     /// Makes the graph smaller and its loops shorter. It does the same as before.

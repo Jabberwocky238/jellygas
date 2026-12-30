@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! file     = "j8c\0" version:u8 memory:uint count:uint function*
-//! function = name:(uint bytes) params:uint result:type count:uint type* count:uint insn*
+//! function = name:(uint bytes) params:uint result:type count:uint type* count:uint insn* count:uint handler*
+//! handler  = from:uint to:uint target:uint register:uint
 //! type     = 0 bool | 1 i32 | 2 i64 | 3 f32 | 4 f64
 //! insn     = number:u8 operand*           numbers and operands: `Kind`
 //! operand  = register, function, offset:uint | target:int, from the instruction itself
@@ -13,8 +14,10 @@
 //!
 //! A module has exactly one such form: what differs from it, as a number with needless bytes, is no file.
 
+use crate::bytecode::{Function, Handler, Insn, Module};
 use crate::bytecode::{Kind, Operand, Shape};
-use crate::{Function, Insn, Module, Rep, Unsound};
+use crate::check::Unsound;
+use crate::op::Rep;
 
 const MAGIC: &[u8; 4] = b"j8c\0";
 const VERSION: u8 = 1;
@@ -86,6 +89,12 @@ impl Module {
             uint(&mut out, f.code.len() as u64);
             for (pc, i) in (0..).zip(&f.code) {
                 insn(&mut out, f, pc, i);
+            }
+            uint(&mut out, f.handlers.len() as u64);
+            for h in &f.handlers {
+                for n in [h.from, h.to, h.target, h.register.into()] {
+                    uint(&mut out, n.into());
+                }
             }
         }
         out
@@ -203,7 +212,8 @@ impl Reader<'_> {
         let (params, result) = (self.small()?, self.ty()?);
         let registers = self.many(|r, _| r.ty())?;
         let code = self.many(|r, pc| r.insn(&registers, pc))?;
-        Some(Function { name, registers, params, result, code })
+        let handlers = self.many(|r, _| Some(Handler { from: r.small()?, to: r.small()?, target: r.small()?, register: r.small()? }))?;
+        Some(Function { name, registers, params, result, code, handlers })
     }
 
     fn insn(&mut self, registers: &[Rep], pc: u32) -> Option<Insn> {

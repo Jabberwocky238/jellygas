@@ -1,6 +1,7 @@
 //! The language's nodes to the engine's.
 
-use crate::{B, Graph, Language, Op, Rep, V};
+use crate::graph::{Graph, Language};
+use crate::op::{self, B, Op, Rep, V};
 
 /// Where a node was: what is pushed takes its place.
 pub struct Cursor<'g, L: Language> {
@@ -44,7 +45,7 @@ impl<L: Language> Graph<L> {
     /// Replaces every node of the language by what `f` pushes for it; `f` gives what stands for the node's value, when it has one.
     pub fn expand(&mut self, mut f: impl FnMut(&L::Node, &mut Cursor<'_, L>) -> Option<V>) {
         let mut is: Vec<Option<V>> = vec![None; self.insts.len()];
-        for b in 0..Self::index(self.blocks.len()) {
+        for b in 0..op::index(self.blocks.len()) {
             if !self.blocks[b as usize].insts.iter().any(|&v| matches!(self.inst(v).op, Op::Language(_))) {
                 continue;
             }

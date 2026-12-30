@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use functable::SingleThreadExecutor;
 use mliruno::target::{Arch, CodeCache, CodeId, CodeTier};
 
-use crate::{Compiled, Context, Exit, Rep, V};
+use crate::lower::{Context, Exit};
+use crate::native::Compiled;
+use crate::op::{Rep, V};
 
 /// The code of one runtime. All of it goes with this, so nothing may run it, or keep an address of it, after that.
 pub struct Code {

@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::{Binary, Compare, Convert, Function, Insn, Module, R, Rep, Unary};
+use crate::bytecode::{Function, Handler, Insn, Module, R};
+use crate::op::{Binary, Compare, Convert, Rep, Unary};
 
 /// What is wrong with a module, and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +81,7 @@ impl Module {
                 args.iter().zip(&g.registers).try_for_each(|(&a, &want)| is(a, want))
             }
             Insn::Return(a) => is(a, f.result),
+            Insn::Throw(a) => is(a, Rep::I64),
         }
     }
 }
@@ -98,6 +100,11 @@ impl Function {
         }
         if u32::try_from(self.code.len()).is_err() || self.code.last().is_none_or(Insn::goes_on) {
             return Err("it runs past its end".into());
+        }
+        let end = self.code.len();
+        let bad = |h: &Handler| h.from >= h.to || h.to as usize > end || h.target as usize >= end || self.registers.get(usize::from(h.register)) != Some(&Rep::I64);
+        if self.handlers.iter().any(bad) {
+            return Err("a catch without instructions, or without an i64 for what is thrown".into());
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Frames as windows of one stack.
 
-use jellygas::{Full, Kind, Stack, StackCode};
+use jellygas::{Full, Kind, Layout, Stack};
 
 /// The kinds of the registers, at every instruction but 9, where all are dead.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8,7 +8,7 @@ struct Code(&'static [Kind]);
 
 use Kind::{Raw, Ref, Value};
 
-impl StackCode for Code {
+impl Layout for Code {
     fn registers(&self) -> usize {
         self.0.len()
     }
@@ -103,7 +103,7 @@ fn the_collector_sees_each_reference_once_and_no_number() {
     seen.sort_by_key(|x| x.1);
     assert_eq!(seen, [(Value, 1), (Ref, 3), (Value, 10), (Ref, 30), (Value, 40)]);
     assert_eq!(s.registers(), [110, 20, 130, 140], "what moved is found again");
-    s.frame_mut().expect("a frame").pc = 9;
+    s.set_pc(9);
     let mut n = 0;
     s.roots(|_, _| n += 1);
     assert_eq!(n, 2, "the dead are not looked at");

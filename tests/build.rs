@@ -42,6 +42,8 @@ enum I {
     /// When the register is not 0.
     If(usize, u32),
     Return(usize),
+    /// The result of the code, called with a register.
+    Inline(usize, usize, &'static [Self]),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,7 +87,7 @@ impl Source for Code {
     fn step(&self, pc: u32) -> Step {
         let (reads, writes, target, next) = match self.0[pc as usize] {
             I::Int(d, _) => (vec![], Some(d), None, true),
-            I::Half(d, a) => (vec![a], Some(d), None, true),
+            I::Half(d, a) | I::Inline(d, a, _) => (vec![a], Some(d), None, true),
             I::Add(d, a, b) => (vec![a, b], Some(d), None, true),
             I::Check(a) => (vec![a], None, None, true),
             I::Call => (vec![], None, None, true),
@@ -103,7 +105,12 @@ impl Source for Code {
         Ok(())
     }
 
-    fn translate(&self, h: &mut At<'_>) -> Result<Flow, String> {
+    fn enter_inlined(&self, h: &mut At<'_>, args: &[V]) -> Result<(), String> {
+        h.set(0, args[0]);
+        Ok(())
+    }
+
+    fn translate(&self, h: &mut At<'_>) -> Result<Flow<Self>, String> {
         match self.0[h.pc() as usize] {
             I::Int(d, x) => {
                 let v = h.push(Op::Bits(x), Rep::I32);
@@ -142,10 +149,14 @@ impl Source for Code {
                 let c = h.push(Op::Compare(Compare::Ne, a, zero), Rep::Bool);
                 return Ok(Flow::Branch(c, t, h.pc() + 1));
             }
-            I::Return(a) => {
-                h.push(Op::Return(h.get(a)), Rep::None);
-                return Ok(Flow::End);
+            I::Inline(d, a, code) => {
+                let callee = Self(code.to_vec());
+                if !h.may_inline(&callee) {
+                    return Err("too much".into());
+                }
+                return Ok(Flow::Inline { callee, args: vec![h.get(a)], ret: d });
             }
+            I::Return(a) => return Ok(Flow::Return(h.get(a))),
         }
         Ok(Flow::Next)
     }
@@ -235,6 +246,36 @@ fn a_state_has_what_is_read_from_there_on() {
     assert_eq!((frame.func, frame.pc), ("toy", 2));
     let live: Vec<bool> = frame.slots.iter().map(|s| matches!(s, Slot::Value(_))).collect();
     assert_eq!(live, [true, true, false, false]);
+}
+
+#[test]
+fn a_call_that_is_gone_into_has_both_frames() {
+    use I::{Add, Inline, Int, Return};
+    // r2 is read after the call, r3 is not, and r1 is what it returns
+    let g = build(vec![Int(1, 1), Int(2, 2), Int(3, 3), Inline(1, 0, &[Int(1, 5), I::Check(1), Add(0, 0, 1), Return(0)]), Add(1, 1, 2), Return(1)]);
+    let fs = ops(&g).find_map(|x| if let Op::Language(Check(_, fs)) = x.1 { Some(*fs) } else { None }).expect("a check");
+    let frames = &g.state(fs).frames;
+    assert_eq!(frames.iter().map(|f| (f.pc, f.ret)).collect::<Vec<_>>(), [(4, None), (1, Some(1))]);
+    let live = |i: usize| frames[i].slots.iter().map(|s| matches!(s, Slot::Value(_))).collect::<Vec<_>>();
+    assert_eq!((live(0), live(1)), (vec![false, false, true, false], vec![true, true, false, false]));
+}
+
+#[test]
+fn the_ways_out_of_a_call_meet_after_it() {
+    use I::{Half, If, Inline, Return};
+    let g = build(vec![Inline(1, 0, &[If(0, 2), Return(0), Half(0, 0), Return(0)]), Return(1)]);
+    assert_eq!(phis(&g), [Rep::F64]);
+    assert_eq!(ops(&g).filter(|x| matches!(x.1, Op::Return(_))).count(), 1);
+}
+
+#[test]
+fn calls_are_gone_into_only_so_far() {
+    const ONE: I = I::Inline(0, 0, &[I::Return(0)]);
+    const DEEP: I = I::Inline(0, 0, &[I::Inline(0, 0, &[I::Return(0)]), I::Return(0)]);
+    // Every function here is of one name: one in itself is as far as it goes
+    assert!(Graph::build(&Code(vec![ONE, I::Return(0)]), 0).is_ok());
+    assert!(Graph::build(&Code(vec![DEEP, I::Return(0)]), 0).is_err());
+    assert!(Graph::build(&Code(vec![I::Inline(0, 0, &[I::Call; 81]), I::Return(0)]), 0).is_err());
 }
 
 #[test]

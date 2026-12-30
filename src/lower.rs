@@ -6,9 +6,10 @@ use mliruno::context::{BlockId, Ty, ValueId};
 use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::target::{ExitType, ExitValue};
 
+use crate::graph::{Graph, Language};
+use crate::op::{Access, B, Binary, Compare, Convert, Fs, Op, Overflowing, Rep, Unary, V};
 use crate::order::Order;
 use crate::unit::{self, Unit as Out};
-use crate::{Access, B, Binary, Compare, Convert, Fs, Graph, Language, Op, Overflowing, Rep, Unary, V};
 
 /// What machine code shares with the runtime. Its address is the first word of every function; the embedder's own state can follow it.
 #[repr(C)]
@@ -552,8 +553,31 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                 let (both, zero) = (self.out.binary(M::And, from_a, from_b), self.int(rep, 0));
                 Ok((x, self.out.icmp(ICmpPredicate::Slt, both, zero)))
             }
+            Rep::I64 => {
+                let x = self.out.binary(M::Mul, a, b);
+                let (high, sign) = (self.high(a, b), self.int(rep, 63));
+                let sign = self.out.binary(M::ShrS, x, sign);
+                Ok((x, self.out.icmp(ICmpPredicate::Ne, high, sign)))
+            }
             _ => Err(format!("overflowing {op:?} of {rep:?}")),
         }
+    }
+
+    /// The high half of the product of two signed 64-bit integers, from those of their halves: no op of `llvm` gives it.
+    fn high(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        use unit::Binary as M;
+        let (half, low) = (self.int(Rep::I64, 32), self.int(Rep::I64, 0xFFFF_FFFF));
+        let out = &mut self.out;
+        let (a0, a1) = (out.binary(M::And, a, low), out.binary(M::ShrS, a, half));
+        let (b0, b1) = (out.binary(M::And, b, low), out.binary(M::ShrS, b, half));
+        let (x, y, z, w) = (out.binary(M::Mul, a0, b0), out.binary(M::Mul, a1, b0), out.binary(M::Mul, a0, b1), out.binary(M::Mul, a1, b1));
+        let carry = out.binary(M::ShrU, x, half);
+        let t = out.binary(M::Add, y, carry);
+        let (t0, t1) = (out.binary(M::And, t, low), out.binary(M::ShrS, t, half));
+        let u = out.binary(M::Add, t0, z);
+        let u = out.binary(M::ShrS, u, half);
+        let sum = out.binary(M::Add, w, t1);
+        out.binary(M::Add, sum, u)
     }
 
     fn compare(&mut self, op: Compare, a: V, b: V) -> Lowering<ValueId> {

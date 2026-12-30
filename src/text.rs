@@ -6,6 +6,7 @@
 //! fn sum(r0: i32) -> i32 {         ; a name that is no word is quoted: "a b"
 //!   reg r1, r2: i32                ; the other registers, in order
 //!   reg r3: bool
+//!   catch loop, done, late, r4     ; what is thrown from `loop` up to `done` goes on at `late`, in r4
 //!
 //! loop:
 //!   lt r3, r1, r0
@@ -23,8 +24,10 @@
 use core::fmt::Write;
 use std::collections::BTreeMap;
 
+use crate::bytecode::{Function, Handler, Insn, Module, R};
 use crate::bytecode::{Kind, Operand, Shape};
-use crate::{Function, Insn, Module, R, Rep, Unsound};
+use crate::check::Unsound;
+use crate::op::Rep;
 
 /// Why text is no `.j8s`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,7 +79,11 @@ impl Module {
             writeln!(f, "  reg {}: {}", names.join(", "), same[0].name())?;
             r += same.len();
         }
-        let mut targets: Vec<u32> = function.code.iter().filter_map(Insn::target).collect();
+        for h in &function.handlers {
+            writeln!(f, "  catch L{}, L{}, L{}, r{}", h.from, h.to, h.target, h.register)?;
+        }
+        let caught = function.handlers.iter().flat_map(|h| [h.from, h.to, h.target]);
+        let mut targets: Vec<u32> = function.code.iter().filter_map(Insn::target).chain(caught).collect();
         targets.sort_unstable();
         for (pc, i) in (0..).zip(&function.code) {
             if targets.binary_search(&pc).is_ok() {
@@ -107,6 +114,10 @@ impl Module {
                 sep = ", ";
             }
             writeln!(f, "{line}")?;
+        }
+        // A catch may go up to the end
+        if targets.last().is_some_and(|&t| t as usize == function.code.len()) {
+            writeln!(f, "L{}:", function.code.len())?;
         }
         writeln!(f, "}}")
     }
@@ -281,6 +292,7 @@ struct Head {
     labels: BTreeMap<String, u32>,
     /// Each with its line.
     code: Vec<(usize, Line)>,
+    catches: Vec<(usize, Line)>,
 }
 
 impl Head {
@@ -301,7 +313,7 @@ impl Head {
         let result = line.ty()?;
         line.want("{")?;
         let params = u16::try_from(registers.len()).map_err(|e| e.to_string())?;
-        Ok(Self { function: Function { name, registers, params, result, code: Vec::new() }, labels: BTreeMap::new(), code: Vec::new() })
+        Ok(Self { function: Function { name, registers, params, result, code: Vec::new(), handlers: Vec::new() }, labels: BTreeMap::new(), code: Vec::new(), catches: Vec::new() })
     }
 
     fn declare(registers: &mut [Rep], r: R) -> Read<()> {
@@ -322,6 +334,23 @@ impl Head {
         let ty = line.ty()?;
         self.function.registers[from..].fill(ty);
         Ok(())
+    }
+
+    fn label(&self, line: &mut Line) -> Read<u32> {
+        let w = line.word("a label")?;
+        self.labels.get(&w).copied().ok_or_else(|| format!("there is no label `{w}`"))
+    }
+
+    fn handler(&self, line: &mut Line) -> Read<Handler> {
+        let from = self.label(line)?;
+        line.want(",")?;
+        let to = self.label(line)?;
+        line.want(",")?;
+        let target = self.label(line)?;
+        line.want(",")?;
+        let register = line.register()?;
+        line.end()?;
+        Ok(Handler { from, to, target, register })
     }
 
     fn insn(&self, line: &mut Line, functions: &BTreeMap<String, u32>) -> Read<Insn> {
@@ -351,10 +380,7 @@ impl Head {
                     let w = line.word("a constant")?;
                     Operand::Constant(ty.parse(&w).ok_or_else(|| format!("`{w}` is no {}", ty.name()))?)
                 }
-                Shape::Target => {
-                    let w = line.word("a label")?;
-                    Operand::Number(*self.labels.get(&w).ok_or_else(|| format!("there is no label `{w}`"))?)
-                }
+                Shape::Target => Operand::Number(self.label(line)?),
                 Shape::Function => {
                     let name = line.name()?;
                     Operand::Number(*functions.get(&name).ok_or_else(|| format!("there is no function `{name}`"))?)
@@ -391,7 +417,11 @@ impl Module {
                 code.push(head.insn(&mut tokens, &names).map_err(|why| BadText { line, why })?);
                 from.push(line);
             }
-            module.functions.push(Function { code, ..head.function });
+            let mut handlers = Vec::new();
+            for (line, mut tokens) in core::mem::take(&mut head.catches) {
+                handlers.push(head.handler(&mut tokens).map_err(|why| BadText { line, why })?);
+            }
+            module.functions.push(Function { code, handlers, ..head.function });
             lines.push((at, from));
         }
         module.check().map_err(|e| Self::unsound(&module, &lines, &e))?;
@@ -439,6 +469,11 @@ impl Module {
                     return Err("a register after an instruction".into());
                 }
                 head.registers(&mut line)?;
+            }
+            ([Token::Word(w), ..], Some((_, head))) if w == "catch" => {
+                line.tokens.next();
+                head.catches.push((number, line));
+                return Ok(());
             }
             (_, Some((_, head))) => {
                 head.code.push((number, line));

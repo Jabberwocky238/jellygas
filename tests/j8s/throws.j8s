@@ -1,0 +1,150 @@
+; What is thrown, by an instruction or from a call, compiled or not, goes to the first catch around it.
+;! checked(1) = 100
+;! checked(0) = 7
+;! nobody(-3) = trap thrown -3
+;! nobody(2) = 2
+;! through(4) = 1004
+;! through(-4) = -4
+;! old(1) = 1
+;! old(-1) = 40
+;! again(5) = 5
+;! again(5) fuel 6 = trap out of fuel
+;! first(9) = 1
+;! traps(0) = trap divide by zero
+;! big(3, 4) = 12
+;! big(4294967296, 4294967296) = 0
+;! big(-4294967296, 2147483648) = -9223372036854775808
+;! big(-9223372036854775808, -1) = 0
+;! many(1000) = 499500
+
+fn checked(r0: i64) -> i64 {
+  reg r1, r2: i64
+  reg r3: bool
+  catch from, to, caught, r1
+  ne r3, r0, r2
+from:
+  if r3, fine
+  const r2, 7
+  throw r2
+to:
+fine:
+  const r1, 100
+caught:
+  ret r1
+}
+
+fn nobody(r0: i64) -> i64 {
+  reg r1: i64
+  reg r2: bool
+  lt r2, r0, r1
+  if r2, bad
+  ret r0
+bad:
+  throw r0
+}
+
+fn middle(r0: i64) -> i64 {
+  reg r1: i64
+  call r1, nobody, r0
+  const r0, 1000
+  add r1, r1, r0
+  ret r1
+}
+
+fn through(r0: i64) -> i64 {
+  reg r1: i64
+  catch from, to, caught, r1
+from:
+  call r1, middle, r0
+to:
+caught:
+  ret r1
+}
+
+; The register of a call that throws keeps what it had
+fn old(r0: i64) -> i64 {
+  reg r1, r2: i64
+  catch from, to, caught, r2
+  const r1, 41
+from:
+  call r1, nobody, r0
+to:
+  ret r1
+caught:
+  add r1, r1, r2
+  ret r1
+}
+
+; A loop that only a catch closes
+fn again(r0: i64) -> i64 {
+  reg r1, r2, r3: i64
+  reg r4: bool
+  catch from, to, from, r1
+  const r3, 1
+from:
+  lt r4, r1, r0
+  ifnot r4, done
+  add r2, r1, r3
+  throw r2
+to:
+done:
+  ret r1
+}
+
+fn first(r0: i64) -> i64 {
+  reg r1: i64
+  catch b, c, one, r1
+  catch a, c, two, r1
+a:
+  const r1, 0
+b:
+  throw r0
+c:
+one:
+  const r1, 1
+  ret r1
+two:
+  const r1, 2
+  ret r1
+}
+
+fn traps(r0: i64) -> i64 {
+  reg r1: i64
+  catch a, b, b, r1
+a:
+  div r0, r0, r0
+b:
+  ret r0
+}
+
+fn big(r0: i64, r1: i64) -> i64 {
+  reg r2: i64
+  mul.try r2, r0, r1, late
+late:
+  ret r2
+}
+
+; Every other round throws
+fn many(r0: i64) -> i64 {
+  reg r1, r2, r3, r4, r5: i64
+  reg r6: bool
+  catch from, to, caught, r4
+  const r3, 1
+loop:
+  lt r6, r1, r0
+  ifnot r6, done
+  and r4, r1, r3
+  bits r6, r4
+from:
+  ifnot r6, even
+  throw r1
+even:
+  add r4, r1, r5
+to:
+caught:
+  add r2, r2, r4
+  add r1, r1, r3
+  jump loop
+done:
+  ret r2
+}

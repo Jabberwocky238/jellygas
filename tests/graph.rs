@@ -49,7 +49,7 @@ const FIELD: Access = Access { bytes: 8, signed: false, anywhere: true };
 
 fn state(g: &mut Graph<Toy>, pc: u32, slots: &[V]) -> Fs {
     let slots = slots.iter().map(|&v| Slot::Value(v)).collect();
-    g.add_state(FrameState { frames: vec![Frame { func: "f", pc, slots }], ..FrameState::default() })
+    g.add_state(FrameState { frames: vec![Frame { func: "f", pc, ret: None, slots }], ..FrameState::default() })
 }
 
 /// `for i in 0..n { <body> }`, where `n` is parameter 0 and `p` parameter 1.

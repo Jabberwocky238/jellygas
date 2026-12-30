@@ -1,7 +1,8 @@
 //! Whether a graph is one.
 
+use crate::graph::{Graph, Language};
+use crate::op::{B, Op, V};
 use crate::order::Order;
-use crate::{B, Graph, Language, Op, V};
 
 /// What is wrong with a graph, and at which instruction or block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

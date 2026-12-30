@@ -1,6 +1,7 @@
 //! What each operation gives, as the interpreter has it: on words whose high bits are 0.
 
-use crate::{Binary, Compare, Convert, Overflowing, Rep, Trap, Unary};
+use crate::bytecode::Trap;
+use crate::op::{Binary, Compare, Convert, Overflowing, Rep, Unary};
 
 /// The low bits of `x` that a value of `ty` has.
 pub(crate) fn low(ty: Rep, x: u64) -> u64 {
