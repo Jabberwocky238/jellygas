@@ -1,0 +1,285 @@
+//! A made-up language on the engine: the engine knows of it what `Language` says and nothing else.
+
+use jellygas::{Access, B, Binary, Compare, Effect, Frame, FrameState, Fs, Graph, Invalid, Language, Loop, Node, Op, Overflowing, Rep, Slot, V};
+
+#[derive(Debug)]
+struct Toy;
+
+#[derive(Clone, Debug, PartialEq)]
+enum ToyNode {
+    /// Fails for a word that is no integer.
+    IsInt(V, Fs),
+    Print(V),
+}
+
+impl Node for ToyNode {
+    fn operands(&self, f: &mut dyn FnMut(V)) {
+        let (ToyNode::IsInt(v, _) | ToyNode::Print(v)) = self;
+        f(*v);
+    }
+
+    fn operands_mut(&mut self, f: &mut dyn FnMut(&mut V)) {
+        let (ToyNode::IsInt(v, _) | ToyNode::Print(v)) = self;
+        f(v);
+    }
+
+    fn frame_state(&self) -> Option<Fs> {
+        if let ToyNode::IsInt(_, fs) = self { Some(*fs) } else { None }
+    }
+
+    fn set_frame_state(&mut self, to: Fs) {
+        if let ToyNode::IsInt(_, fs) = self {
+            *fs = to;
+        }
+    }
+
+    fn effect(&self) -> Effect {
+        if matches!(self, ToyNode::IsInt(..)) { Effect::Guard } else { Effect::Write }
+    }
+}
+
+impl Language for Toy {
+    type Node = ToyNode;
+    type Func = &'static str;
+    type Object = ();
+}
+
+const WORD: Access = Access { bytes: 8, signed: false, anywhere: false };
+const FIELD: Access = Access { bytes: 8, signed: false, anywhere: true };
+
+fn state(g: &mut Graph<Toy>, pc: u32, slots: &[V]) -> Fs {
+    let slots = slots.iter().map(|&v| Slot::Value(v)).collect();
+    g.add_state(FrameState { frames: vec![Frame { func: "f", pc, slots }], ..FrameState::default() })
+}
+
+/// `for i in 0..n { <body> }`, where `n` is parameter 0 and `p` parameter 1.
+struct Counting {
+    g: Graph<Toy>,
+    body: B,
+    preheader: B,
+    p: V,
+    i: V,
+    outside: Fs,
+}
+
+impl Counting {
+    fn new() -> Self {
+        let mut g = Graph::default();
+        let preheader = Graph::<Toy>::ENTRY;
+        let (header, body, end) = (g.add_block(), g.add_block(), g.add_block());
+        let n = g.push(preheader, Op::Param(0), Rep::I32);
+        let p = g.push(preheader, Op::Param(1), Rep::Word);
+        let zero = g.push(preheader, Op::Bits(0), Rep::I32);
+        let outside = state(&mut g, 1, &[zero, n, p]);
+        g.push(preheader, Op::Jump(header), Rep::None);
+        let i = g.push_phi(header, vec![zero], Rep::I32);
+        let more = g.push(header, Op::Compare(Compare::Lt, i, n), Rep::Bool);
+        g.push(header, Op::Branch(more, body, end), Rep::None);
+        g.push(end, Op::Return(i), Rep::None);
+        g.add_loop(Loop { header, preheader, state: outside });
+        Self { g, body, preheader, p, i, outside }
+    }
+
+    fn push(&mut self, op: Op<ToyNode>, rep: Rep) -> V {
+        self.g.push(self.body, op, rep)
+    }
+
+    fn close(mut self) -> Self {
+        let one = self.push(Op::Bits(1), Rep::I32);
+        let next = self.push(Op::Binary(Binary::Add, self.i, one), Rep::I32);
+        self.push(Op::Jump(1), Rep::None);
+        self.g.phi_mut(self.i).expect("a phi").push(next);
+        self.g.verify().expect("a graph before");
+        self.g.optimize();
+        self.g.verify().expect("a graph after");
+        self
+    }
+
+    fn is_outside(&self, v: V) -> bool {
+        self.g.block(self.preheader).insts().contains(&v)
+    }
+
+    fn is_inside(&self, v: V) -> bool {
+        self.g.block(self.body).insts().contains(&v)
+    }
+}
+
+#[test]
+fn a_guard_of_what_does_not_change_leaves_the_loop_with_its_state() {
+    let mut c = Counting::new();
+    let within = state(&mut c.g, 5, &[c.i, c.p]);
+    let guard = c.push(Op::Language(ToyNode::IsInt(c.p, within)), Rep::None);
+    let varies = c.push(Op::Overflowing(Overflowing::Add, c.i, c.i, within), Rep::I32);
+    c.push(Op::Language(ToyNode::Print(varies)), Rep::None);
+    let c = c.close();
+    assert!(c.is_outside(guard));
+    assert_eq!(c.g.inst(guard).op.frame_state(), Some(c.outside), "it goes back to the loop's head");
+    assert_eq!(c.g.hoisted(), [(guard, within)]);
+    assert!(c.is_inside(varies), "what depends on the round stays");
+    assert_eq!(c.g.inst(varies).op.frame_state(), Some(within));
+}
+
+#[test]
+fn a_load_leaves_the_loop_only_when_nothing_writes_and_it_is_safe_anywhere() {
+    let run = |access: Access, writes: bool| {
+        let mut c = Counting::new();
+        let load = c.push(Op::Load(access, c.p, 8), Rep::I64);
+        if writes {
+            c.push(Op::Store(WORD, c.p, 16, load), Rep::None);
+        } else {
+            let zero = c.push(Op::Bits(0), Rep::I64);
+            let ok = c.push(Op::Compare(Compare::Ne, load, zero), Rep::Bool);
+            let fs = state(&mut c.g, 6, &[c.i]);
+            c.push(Op::Check(ok, true, fs), Rep::None);
+        }
+        let c = c.close();
+        assert_ne!(c.is_outside(load), c.is_inside(load));
+        c.is_outside(load)
+    };
+    assert!(run(FIELD, false));
+    assert!(!run(FIELD, true), "the store may change it");
+    assert!(!run(WORD, false), "what comes before may be what makes it safe");
+}
+
+#[test]
+fn a_division_stays_behind_its_check() {
+    let mut c = Counting::new();
+    let d = c.push(Op::Binary(Binary::Div, 0, 0), Rep::I32);
+    c.push(Op::Language(ToyNode::Print(d)), Rep::None);
+    let c = c.close();
+    assert!(c.is_inside(d));
+}
+
+#[test]
+fn a_guard_that_only_some_rounds_reach_stays() {
+    let mut c = Counting::new();
+    let (some, join) = (c.g.add_block(), c.g.add_block());
+    let odd = c.push(Op::Convert(jellygas::Convert::Bits, c.i), Rep::Bool);
+    c.push(Op::Branch(odd, some, join), Rep::None);
+    let fs = state(&mut c.g, 7, &[c.i]);
+    let guard = c.g.push(some, Op::Language(ToyNode::IsInt(c.p, fs)), Rep::None);
+    c.g.push(some, Op::Jump(join), Rep::None);
+    c.body = join;
+    let c = c.close();
+    assert_eq!(c.g.block(some).insts()[0], guard);
+    assert_eq!(c.g.hoisted(), []);
+}
+
+#[test]
+fn what_leaves_an_inner_loop_leaves_the_outer_one_too() {
+    let mut g: Graph<Toy> = Graph::default();
+    let (outer, inner, latch) = (g.add_block(), g.add_block(), g.add_block());
+    let middle = g.add_block();
+    let c = g.push(0, Op::Param(0), Rep::Bool);
+    let fs = state(&mut g, 0, &[c]);
+    g.push(0, Op::Jump(outer), Rep::None);
+    g.push(outer, Op::Jump(middle), Rep::None);
+    g.push(middle, Op::Jump(inner), Rep::None);
+    let check = g.push(inner, Op::Check(c, true, fs), Rep::None);
+    g.push(inner, Op::Branch(c, inner, latch), Rep::None);
+    let end = g.add_block();
+    g.push(latch, Op::Branch(c, outer, end), Rep::None);
+    g.push(end, Op::Return(c), Rep::None);
+    g.add_loop(Loop { header: outer, preheader: 0, state: fs });
+    g.add_loop(Loop { header: inner, preheader: middle, state: fs });
+    g.optimize();
+    g.verify().expect("a graph");
+    assert!(g.block(0).insts().contains(&check));
+}
+
+#[test]
+fn a_loop_entered_another_way_is_left_alone() {
+    let mut g: Graph<Toy> = Graph::default();
+    let (pre, other, header, end) = (g.add_block(), g.add_block(), g.add_block(), g.add_block());
+    let c = g.push(0, Op::Param(0), Rep::Bool);
+    let fs = state(&mut g, 0, &[c]);
+    g.push(0, Op::Branch(c, pre, other), Rep::None);
+    g.push(pre, Op::Jump(header), Rep::None);
+    g.push(other, Op::Jump(header), Rep::None);
+    let check = g.push(header, Op::Check(c, true, fs), Rep::None);
+    g.push(header, Op::Branch(c, header, end), Rep::None);
+    g.push(end, Op::Return(c), Rep::None);
+    g.add_loop(Loop { header, preheader: pre, state: fs });
+    g.optimize();
+    assert!(g.block(header).insts().contains(&check));
+}
+
+#[test]
+fn what_only_a_frame_state_reads_lives_and_what_nobody_reads_goes() {
+    let mut g: Graph<Toy> = Graph::default();
+    let c = g.push(0, Op::Param(0), Rep::Bool);
+    let (kept, dropped) = (g.push(0, Op::Bits(7), Rep::I64), g.push(0, Op::Bits(8), Rep::I64));
+    let fs = state(&mut g, 3, &[kept]);
+    g.push(0, Op::Check(c, true, fs), Rep::None);
+    g.push(0, Op::Return(c), Rep::None);
+    g.optimize();
+    assert!(g.block(0).insts().contains(&kept));
+    assert!(!g.block(0).insts().contains(&dropped));
+}
+
+#[test]
+fn a_phi_of_one_value_is_that_value_also_in_frame_states() {
+    let mut c = Counting::new();
+    let same = c.g.push_phi(1, vec![c.p], Rep::Word);
+    let differs = c.g.push_phi(1, vec![c.p], Rep::Word);
+    let fs = state(&mut c.g, 4, &[same, differs]);
+    c.push(Op::Poll(fs), Rep::None);
+    let other = c.push(Op::Load(WORD, c.p, 0), Rep::Word);
+    c.g.phi_mut(same).expect("a phi").push(same);
+    c.g.phi_mut(differs).expect("a phi").push(other);
+    let c = c.close();
+    assert_eq!(c.g.state(fs).frames[0].slots, [Slot::Value(c.p), Slot::Value(differs)]);
+    assert!(!c.g.block(1).insts().contains(&same) && c.g.block(1).insts().contains(&differs));
+}
+
+#[test]
+fn an_input_from_a_block_nothing_reaches_goes_with_it() {
+    let mut g: Graph<Toy> = Graph::default();
+    let (dead, join) = (g.add_block(), g.add_block());
+    let (a, b) = (g.push(0, Op::Param(0), Rep::I32), g.push(dead, Op::Bits(2), Rep::I32));
+    g.push(dead, Op::Jump(join), Rep::None);
+    g.push(0, Op::Jump(join), Rep::None);
+    let phi = g.push_phi(join, vec![b, a], Rep::I32);
+    g.push(join, Op::Return(phi), Rep::None);
+    g.optimize();
+    g.verify().expect("a graph");
+    assert_eq!(g.block(join).preds(), [0]);
+    assert_eq!(g.inst(phi).op, Op::Phi(vec![a]));
+}
+
+#[test]
+fn verify_refuses_what_is_no_graph() {
+    let mut open: Graph<Toy> = Graph::default();
+    open.push(0, Op::Bits(0), Rep::I32);
+    assert_eq!(open.verify(), Err(Invalid::Open(0)));
+
+    let mut after: Graph<Toy> = Graph::default();
+    let x = after.push(0, Op::Bits(0), Rep::I32);
+    after.push(0, Op::Return(x), Rep::None);
+    let second = after.push(0, Op::Return(x), Rep::None);
+    assert_eq!(after.verify(), Err(Invalid::AfterEnd(second)));
+
+    let mut early: Graph<Toy> = Graph::default();
+    let sum = early.push(0, Op::Binary(Binary::Add, 1, 1), Rep::I32);
+    let one = early.push(0, Op::Bits(1), Rep::I32);
+    early.push(0, Op::Return(sum), Rep::None);
+    assert_eq!(early.verify(), Err(Invalid::Undefined(sum, one)));
+
+    // Only one of two ways to the end makes the value
+    let mut arm: Graph<Toy> = Graph::default();
+    let (left, end) = (arm.add_block(), arm.add_block());
+    let c = arm.push(0, Op::Param(0), Rep::Bool);
+    arm.push(0, Op::Branch(c, left, end), Rep::None);
+    let made = arm.push(left, Op::Bits(1), Rep::I32);
+    arm.push(left, Op::Jump(end), Rep::None);
+    let ret = arm.push(end, Op::Return(made), Rep::None);
+    assert_eq!(arm.verify(), Err(Invalid::Undefined(ret, made)));
+
+    let mut phi: Graph<Toy> = Graph::default();
+    let next = phi.add_block();
+    let a = phi.push(0, Op::Bits(1), Rep::I32);
+    phi.push(0, Op::Jump(next), Rep::None);
+    let p = phi.push_phi(next, vec![a, a], Rep::I32);
+    phi.push(next, Op::Return(p), Rep::None);
+    assert_eq!(phi.verify(), Err(Invalid::Phi(p)));
+}

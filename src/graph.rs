@@ -1,0 +1,235 @@
+//! A graph: blocks of instructions in SSA form, and the frames to go back to.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::{Debug, Write};
+
+use crate::{B, Fs, Node, Op, Rep, V};
+
+/// What the engine leaves to the language it compiles.
+pub trait Language {
+    /// Operations of its own.
+    type Node: Node + Clone + Debug;
+    /// Names a function of the interpreter.
+    type Func: Clone + Debug;
+    /// What an object is besides its fields.
+    type Object: Clone + Debug;
+}
+
+#[derive(Clone, Debug)]
+pub struct Inst<N> {
+    pub op: Op<N>,
+    pub rep: Rep,
+    pub(crate) block: B,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Block {
+    pub(crate) insts: Vec<V>,
+    pub(crate) preds: Vec<B>,
+    /// Seldom runs: its code goes out of the way.
+    pub cold: bool,
+}
+
+impl Block {
+    pub fn insts(&self) -> &[V] {
+        &self.insts
+    }
+
+    /// Where it is come from, a block that branches here both ways twice.
+    pub fn preds(&self) -> &[B] {
+        &self.preds
+    }
+}
+
+/// What a word of the interpreter is when it goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Value(V),
+    /// An object of the state that was never made, by its index.
+    Object(u32),
+    /// Nobody reads it.
+    Dead,
+}
+
+/// An object compiled code did without, to be made when the interpreter goes on.
+#[derive(Clone, Debug)]
+pub struct Object<O> {
+    pub kind: O,
+    pub fields: Vec<Slot>,
+}
+
+/// A frame of the interpreter.
+#[derive(Clone, Debug)]
+pub struct Frame<F> {
+    pub func: F,
+    /// The instruction to go on at.
+    pub pc: u32,
+    pub slots: Vec<Slot>,
+}
+
+/// What the interpreter goes on with.
+#[derive(Debug)]
+pub struct FrameState<L: Language> {
+    /// Outermost first.
+    pub frames: Vec<Frame<L::Func>>,
+    pub objects: Vec<Object<L::Object>>,
+    /// Stores compiled code has put off: address, offset and value.
+    pub writes: Vec<(V, i32, Slot)>,
+    /// The instructions of the interpreter that ran and are not charged yet.
+    pub owed: u32,
+}
+
+impl<L: Language> Default for FrameState<L> {
+    fn default() -> Self {
+        Self { frames: Vec::new(), objects: Vec::new(), writes: Vec::new(), owed: 0 }
+    }
+}
+
+/// Every value `$state` reads, by reference as `$state` is.
+macro_rules! values {
+    ($state:ident, $iter:ident, $f:ident) => {{
+        let slots = $state.frames.$iter().flat_map(|x| x.slots.$iter()).chain($state.objects.$iter().flat_map(|x| x.fields.$iter()));
+        for s in slots {
+            if let Slot::Value(v) = s {
+                $f(v);
+            }
+        }
+        for (address, _, s) in $state.writes.$iter() {
+            $f(address);
+            if let Slot::Value(v) = s {
+                $f(v);
+            }
+        }
+    }};
+}
+
+impl<L: Language> FrameState<L> {
+    pub fn values(&self, mut f: impl FnMut(V)) {
+        let mut each = |v: &V| f(*v);
+        values!(self, iter, each);
+    }
+
+    pub fn values_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        values!(self, iter_mut, f);
+    }
+}
+
+/// A loop code may be moved out of.
+#[derive(Clone, Copy, Debug)]
+pub struct Loop {
+    pub header: B,
+    /// The one block that enters it, which goes nowhere else.
+    pub preheader: B,
+    /// The frames at the loop's head before its first round.
+    pub state: Fs,
+}
+
+#[derive(Debug)]
+pub struct Graph<L: Language> {
+    pub(crate) insts: Vec<Inst<L::Node>>,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) states: Vec<FrameState<L>>,
+    pub(crate) loops: Vec<Loop>,
+    pub(crate) hoisted: Vec<(V, Fs)>,
+}
+
+impl<L: Language> Default for Graph<L> {
+    /// Only the entry block, 0.
+    fn default() -> Self {
+        Self { insts: Vec::new(), blocks: alloc::vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new() }
+    }
+}
+
+impl<L: Language> Graph<L> {
+    pub const ENTRY: B = 0;
+
+    fn index(n: usize) -> u32 {
+        u32::try_from(n).expect("fewer than 2^32 of anything in a graph")
+    }
+
+    pub fn add_block(&mut self) -> B {
+        self.blocks.push(Block::default());
+        Self::index(self.blocks.len() - 1)
+    }
+
+    pub fn add_state(&mut self, s: FrameState<L>) -> Fs {
+        self.states.push(s);
+        Self::index(self.states.len() - 1)
+    }
+
+    pub fn add_loop(&mut self, l: Loop) {
+        self.loops.push(l);
+    }
+
+    /// Adds an instruction at the end of `b`. A jump or a branch makes `b` a predecessor of where it goes.
+    pub fn push(&mut self, b: B, op: Op<L::Node>, rep: Rep) -> V {
+        let v = Self::index(self.insts.len());
+        for s in op.successors() {
+            self.blocks[s as usize].preds.push(b);
+        }
+        self.insts.push(Inst { op, rep, block: b });
+        self.blocks[b as usize].insts.push(v);
+        v
+    }
+
+    /// Adds a phi to `b`, before what is no phi. Its inputs may come later (`phi_mut`): those of a loop are not known at its head.
+    pub fn push_phi(&mut self, b: B, inputs: Vec<V>, rep: Rep) -> V {
+        let v = Self::index(self.insts.len());
+        self.insts.push(Inst { op: Op::Phi(inputs), rep, block: b });
+        let insts = &mut self.blocks[b as usize].insts;
+        let at = insts.iter().position(|&i| !matches!(self.insts[i as usize].op, Op::Phi(_))).unwrap_or(insts.len());
+        insts.insert(at, v);
+        v
+    }
+
+    /// The inputs of the phi `v`; `None` when it is something else.
+    pub fn phi_mut(&mut self, v: V) -> Option<&mut Vec<V>> {
+        match &mut self.insts[v as usize].op {
+            Op::Phi(inputs) => Some(inputs),
+            _ => None,
+        }
+    }
+
+    pub fn inst(&self, v: V) -> &Inst<L::Node> {
+        &self.insts[v as usize]
+    }
+
+    pub fn block(&self, b: B) -> &Block {
+        &self.blocks[b as usize]
+    }
+
+    pub fn block_mut(&mut self, b: B) -> &mut Block {
+        &mut self.blocks[b as usize]
+    }
+
+    pub fn state(&self, fs: Fs) -> &FrameState<L> {
+        &self.states[fs as usize]
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = (B, &Block)> {
+        (0..).zip(&self.blocks)
+    }
+
+    /// The guards that were moved out of loops, with the state each had there: one that fails says something about that place.
+    pub fn hoisted(&self) -> &[(V, Fs)] {
+        &self.hoisted
+    }
+
+    pub(crate) fn successors(&self, b: B) -> impl Iterator<Item = B> + use<L> {
+        self.blocks[b as usize].insts.last().map(|&v| self.insts[v as usize].op.successors()).into_iter().flatten()
+    }
+
+    /// The graph as text, for people.
+    pub fn dump(&self) -> String {
+        let mut s = String::new();
+        for (b, block) in self.blocks().filter(|(_, block)| !block.insts.is_empty()) {
+            let _ = writeln!(s, "b{b} from {:?}{}", block.preds, if block.cold { " cold" } else { "" });
+            for &v in &block.insts {
+                let i = self.inst(v);
+                let _ = writeln!(s, "  v{v}: {:?} = {:?}", i.rep, i.op);
+            }
+        }
+        s
+    }
+}

@@ -1,0 +1,257 @@
+//! The operations of a graph.
+
+use alloc::vec::Vec;
+
+/// An instruction, which is also the value it gives.
+pub type V = u32;
+/// A block.
+pub type B = u32;
+/// A frame state.
+pub type Fs = u32;
+
+/// What a value is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rep {
+    /// No value.
+    None,
+    Bool,
+    I32,
+    I64,
+    F32,
+    F64,
+    /// A word of the language, which the collector looks at.
+    Word,
+}
+
+/// On integers or floats, as the operands are; shifts take the count modulo the width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binary {
+    Add,
+    Sub,
+    Mul,
+    /// Of floats, or of signed integers. The divisor of integers is not zero and the quotient fits: the graph has checked it.
+    Div,
+    DivU,
+    Rem,
+    RemU,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    ShrU,
+    Rotl,
+    Rotr,
+    Min,
+    Max,
+    CopySign,
+}
+
+/// Integer arithmetic that goes back to the interpreter when the result does not fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overflowing {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unary {
+    Neg,
+    Abs,
+    Sqrt,
+    Ceil,
+    Floor,
+    Trunc,
+    Nearest,
+    Clz,
+    Ctz,
+    Popcnt,
+    /// Of the low 8, 16 or 32 bits.
+    Sext8,
+    Sext16,
+    Sext32,
+}
+
+/// Greater is less with the operands exchanged. A NaN is unequal to everything and neither less nor greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Eq,
+    Ne,
+    Lt,
+    LtU,
+    Le,
+    LeU,
+}
+
+/// To the instruction's type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Convert {
+    /// The same bits: the low ones when it is narrower, zero-extended when it is wider.
+    Bits,
+    /// Sign-extended.
+    Sext,
+    /// A signed integer to a float.
+    IntToFloat,
+    UintToFloat,
+    /// A float to a signed integer, saturating; a NaN gives 0.
+    FloatToInt,
+    FloatToUint,
+    /// Between floats.
+    Float,
+}
+
+/// A memory access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub bytes: u8,
+    /// A narrow load is sign-extended.
+    pub signed: bool,
+    /// A load may be made wherever its address is at hand, also ahead of the checks and branches it comes after.
+    pub anywhere: bool,
+}
+
+/// What an operation does besides giving a value, and so what may be done with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing: it depends on its operands alone and can be anywhere.
+    Pure,
+    /// It reads memory, and can be anywhere no write is passed.
+    Read,
+    /// Nothing, but only what comes before it makes it safe. It goes when nobody uses its value.
+    Fixed,
+    /// It looks at its operands alone and may go back to the interpreter: it can be earlier, with an earlier state.
+    Guard,
+    /// Anything else.
+    Write,
+}
+
+/// An operation only the language knows.
+pub trait Node {
+    fn operands(&self, f: &mut dyn FnMut(V));
+
+    fn operands_mut(&mut self, f: &mut dyn FnMut(&mut V));
+
+    /// Where it goes back to the interpreter, when it can.
+    fn frame_state(&self) -> Option<Fs> {
+        None
+    }
+
+    /// Its frame state is `to` from now on. Only asked of a guard.
+    fn set_frame_state(&mut self, _to: Fs) {}
+
+    fn effect(&self) -> Effect {
+        Effect::Write
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op<N> {
+    /// These bits, as a value of the instruction's type.
+    Bits(u64),
+    /// A word the code is entered with.
+    Param(u32),
+    /// One value for each predecessor of the block, in their order.
+    Phi(Vec<V>),
+    Binary(Binary, V, V),
+    Overflowing(Overflowing, V, V, Fs),
+    Unary(Unary, V),
+    Compare(Compare, V, V),
+    Convert(Convert, V),
+    /// The second when the first is set, else the third.
+    Select(V, V, V),
+    /// The value at an address and an offset.
+    Load(Access, V, i32),
+    Store(Access, V, i32, V),
+    /// Goes back to the interpreter unless the value is as told.
+    Check(V, bool, Fs),
+    /// Calls the machine code at an address.
+    Call(V, Vec<V>),
+    /// Takes the price of this many instructions of the interpreter from the budget.
+    Charge(u32),
+    /// Goes back to the interpreter when the budget is spent or somebody waits.
+    Poll(Fs),
+    Language(N),
+    Jump(B),
+    Branch(V, B, B),
+    Return(V),
+    /// Goes back to the interpreter.
+    Deopt(Fs),
+}
+
+/// Calls `$f` with each operand of `$op`, by reference as `$op` is; `$language` does it for a node of the language.
+macro_rules! operands {
+    ($op:expr, $f:ident, $n:ident => $language:expr) => {
+        match $op {
+            Op::Bits(_) | Op::Param(_) | Op::Charge(_) | Op::Poll(_) | Op::Jump(_) | Op::Deopt(_) => {}
+            Op::Phi(vs) => vs.into_iter().for_each(&mut $f),
+            Op::Unary(_, a) | Op::Convert(_, a) | Op::Load(_, a, _) | Op::Check(a, ..) | Op::Branch(a, ..) | Op::Return(a) => $f(a),
+            Op::Binary(_, a, b) | Op::Overflowing(_, a, b, _) | Op::Compare(_, a, b) | Op::Store(_, a, _, b) => {
+                $f(a);
+                $f(b);
+            }
+            Op::Select(c, a, b) => {
+                $f(c);
+                $f(a);
+                $f(b);
+            }
+            Op::Call(code, args) => {
+                $f(code);
+                args.into_iter().for_each(&mut $f);
+            }
+            Op::Language($n) => $language,
+        }
+    };
+}
+
+impl<N: Node> Op<N> {
+    pub fn operands(&self, mut f: impl FnMut(V)) {
+        let mut each = |v: &V| f(*v);
+        operands!(self, each, n => n.operands(&mut |v| each(&v)));
+    }
+
+    pub fn operands_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        operands!(self, f, n => n.operands_mut(&mut f));
+    }
+
+    pub fn frame_state(&self) -> Option<Fs> {
+        match self {
+            Op::Overflowing(.., fs) | Op::Check(.., fs) | Op::Poll(fs) | Op::Deopt(fs) => Some(*fs),
+            Op::Language(n) => n.frame_state(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_frame_state(&mut self, to: Fs) {
+        match self {
+            Op::Overflowing(.., fs) | Op::Check(.., fs) | Op::Poll(fs) | Op::Deopt(fs) => *fs = to,
+            Op::Language(n) => n.set_frame_state(to),
+            _ => {}
+        }
+    }
+
+    pub fn is_terminator(&self) -> bool {
+        matches!(self, Op::Jump(_) | Op::Branch(..) | Op::Return(_) | Op::Deopt(_))
+    }
+
+    pub fn successors(&self) -> impl Iterator<Item = B> + use<N> {
+        let (a, b) = match self {
+            Op::Jump(t) => (Some(*t), None),
+            Op::Branch(_, t, f) => (Some(*t), Some(*f)),
+            _ => (None, None),
+        };
+        a.into_iter().chain(b)
+    }
+
+    pub fn effect(&self) -> Effect {
+        match self {
+            Op::Bits(_) | Op::Unary(..) | Op::Compare(..) | Op::Convert(..) | Op::Select(..) => Effect::Pure,
+            Op::Binary(op, ..) if !matches!(op, Binary::Div | Binary::DivU | Binary::Rem | Binary::RemU) => Effect::Pure,
+            Op::Load(access, ..) if access.anywhere => Effect::Read,
+            Op::Binary(..) | Op::Load(..) | Op::Param(_) | Op::Phi(_) => Effect::Fixed,
+            Op::Overflowing(..) | Op::Check(..) => Effect::Guard,
+            Op::Language(n) => n.effect(),
+            Op::Store(..) | Op::Call(..) | Op::Charge(_) | Op::Poll(_) | Op::Jump(_) | Op::Branch(..) | Op::Return(_) | Op::Deopt(_) => Effect::Write,
+        }
+    }
+}
