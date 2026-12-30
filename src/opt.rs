@@ -1,8 +1,5 @@
 //! The optimizer.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
 use crate::order::Order;
 use crate::{B, Effect, Graph, Language, Loop, Op, V};
 
@@ -45,12 +42,7 @@ impl<L: Language> Graph<L> {
         for b in &mut self.blocks {
             b.insts.retain(|&v| is[v as usize] == v);
         }
-        for i in &mut self.insts {
-            i.op.operands_mut(|v| *v = find(&is, *v));
-        }
-        for s in &mut self.states {
-            s.values_mut(|v| *v = find(&is, *v));
-        }
+        self.replace(|v| find(&is, v));
     }
 
     /// Moves what every round of a loop works out anew, and gets the same, in front of the loop.

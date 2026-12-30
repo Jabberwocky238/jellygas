@@ -1,7 +1,5 @@
 //! A graph: blocks of instructions in SSA form, and the frames to go back to.
 
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt::{Debug, Write};
 
 use crate::{B, Fs, Node, Op, Rep, V};
@@ -137,14 +135,14 @@ pub struct Graph<L: Language> {
 impl<L: Language> Default for Graph<L> {
     /// Only the entry block, 0.
     fn default() -> Self {
-        Self { insts: Vec::new(), blocks: alloc::vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new() }
+        Self { insts: Vec::new(), blocks: vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new() }
     }
 }
 
 impl<L: Language> Graph<L> {
     pub const ENTRY: B = 0;
 
-    fn index(n: usize) -> u32 {
+    pub(crate) fn index(n: usize) -> u32 {
         u32::try_from(n).expect("fewer than 2^32 of anything in a graph")
     }
 
@@ -218,6 +216,16 @@ impl<L: Language> Graph<L> {
 
     pub(crate) fn successors(&self, b: B) -> impl Iterator<Item = B> + use<L> {
         self.blocks[b as usize].insts.last().map(|&v| self.insts[v as usize].op.successors()).into_iter().flatten()
+    }
+
+    /// Has everything that reads a value read `f` of it.
+    pub(crate) fn replace(&mut self, f: impl Fn(V) -> V) {
+        for i in &mut self.insts {
+            i.op.operands_mut(|v| *v = f(*v));
+        }
+        for s in &mut self.states {
+            s.values_mut(|v| *v = f(*v));
+        }
     }
 
     /// The graph as text, for people.

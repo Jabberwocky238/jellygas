@@ -1,10 +1,27 @@
 [package]
 name = "jellygas"
-description = "A speculative JIT engine for managed languages: a graph with frame states, its optimizer, and the way back to the interpreter"
+description = "A speculative JIT engine for managed languages: a graph with frame states, its optimizer, machine code through mliruno, and the way back to the interpreter"
 version = "0.1.0"
 edition = "2024"
 # No license and no remote yet
 publish = false
+
+[dependencies]
+mliruno = { version = "=0.3.26", default-features = false }
+functable = { version = "=0.3.2", default-features = false }
+libc = "0.2"
+clear-cache = "0.1"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+region = "3"
+
+# Code is generated for the architecture this is built for
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+mliruno = { version = "=0.3.26", default-features = false, features = ["dialect-x86"] }
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+mliruno = { version = "=0.3.26", default-features = false, features = ["dialect-aarch64"] }
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+mliruno = { version = "=0.3.26", default-features = false, features = ["dialect-riscv"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -12,3 +29,8 @@ pedantic = { level = "warn", priority = -1 }
 must_use_candidate = "allow"
 missing_panics_doc = "allow"
 missing_errors_doc = "allow"
+# Short names like a / b / x / y are conventional in a lowering
+many_single_char_names = "allow"
+similar_names = "allow"
+# One signature for a family of functions
+needless_pass_by_value = "allow"

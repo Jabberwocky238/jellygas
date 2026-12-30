@@ -1,8 +1,5 @@
 //! The blocks that are reached, in an order, and which dominate which.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
 use crate::{B, Graph, Language};
 
 pub(crate) struct Order {

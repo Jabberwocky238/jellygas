@@ -1,7 +1,5 @@
 //! Whether a graph is one.
 
-use alloc::vec;
-
 use crate::order::Order;
 use crate::{B, Graph, Language, Op, V};
 

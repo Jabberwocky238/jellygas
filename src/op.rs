@@ -1,7 +1,5 @@
 //! The operations of a graph.
 
-use alloc::vec::Vec;
-
 /// An instruction, which is also the value it gives.
 pub type V = u32;
 /// A block.
