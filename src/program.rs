@@ -153,7 +153,7 @@ impl Interpreter for Program {
         let null = c.push(Op::Bits(0), Rep::Word);
         let there = c.push(Op::Compare(Compare::Ne, node.object, null), Rep::Bool);
         c.push(Op::Check(there, true, node.state), Rep::None);
-        let head = c.push(Op::Load(Access { bytes: 8, signed: false, anywhere: false }, node.object, 0), Rep::I64);
+        let head = c.push(Op::Load(Access::WORD, node.object, 0), Rep::I64);
         let want = c.push(Op::Bits(node.record.into()), Rep::I64);
         let right = c.push(Op::Compare(Compare::Eq, head, want), Rep::Bool);
         c.push(Op::Check(right, true, node.state), Rep::None);

@@ -7,7 +7,7 @@ use functable::JumpTable;
 use crate::bytecode::{Function, R, Trap};
 use crate::engine::{Event, Running};
 use crate::eval;
-use crate::isa::{Insn, Kind};
+use crate::isa::{Insn, Kind, TYPES};
 use crate::op::{Binary, Compare, Convert, Overflowing, Rep, Unary};
 use crate::plain::Belief;
 use crate::program::Program;
@@ -31,8 +31,6 @@ pub(crate) struct Step {
     /// The field, or how many registers are passed on.
     n: u32,
 }
-
-const TYPES: [Rep; 4] = [Rep::I32, Rep::I64, Rep::F32, Rep::F64];
 
 const KINDS: usize = 80;
 

@@ -113,6 +113,11 @@ pub struct Access {
     pub anywhere: bool,
 }
 
+impl Access {
+    /// A word of 8 bytes.
+    pub const WORD: Self = Self { bytes: 8, signed: false, anywhere: false };
+}
+
 /// What an operation does besides giving a value, and so what may be done with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {

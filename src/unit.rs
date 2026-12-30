@@ -9,57 +9,6 @@ use mliruno::format::dialects::llvm::{
     SDivOp, SExtOp, SIToFPOp, SRemOp, SelectOp, ShlOp, SqrtOp, StoreOp, SubOp, TruncOp, UDivOp, UIToFPOp, URemOp, XOrOp, ZExtOp,
 };
 
-/// An op of two operands of the type of its result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Binary {
-    Add,
-    Sub,
-    Mul,
-    DivS,
-    DivU,
-    RemS,
-    RemU,
-    And,
-    Or,
-    Xor,
-    Shl,
-    ShrS,
-    ShrU,
-    FAdd,
-    FSub,
-    FMul,
-    FDiv,
-    Minimum,
-    Maximum,
-}
-
-/// An op of one operand of the type of its result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Unary {
-    Sqrt,
-    Ceil,
-    Floor,
-    Trunc,
-    RoundEven,
-    Clz,
-    Ctz,
-}
-
-/// An op that gives its operand at another type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Convert {
-    Trunc,
-    SExt,
-    ZExt,
-    SignedToFloat,
-    UnsignedToFloat,
-    FloatTrunc,
-    FloatExt,
-    FloatToSigned,
-    FloatToUnsigned,
-    Bits,
-}
-
 /// A module that is being made, and the function that is.
 pub(crate) struct Unit<'c> {
     ssa: StaticSingleAssignment<'c>,
@@ -150,59 +99,15 @@ impl<'c> Unit<'c> {
         self.value(&ConstantOp { value, res, ..Default::default() })
     }
 
-    pub(crate) fn binary(&mut self, op: Binary, lhs: ValueId, rhs: ValueId) -> ValueId {
-        let res = self.ty(lhs);
-        match op {
-            Binary::Add => self.value(&AddOp { lhs, rhs, res, ..Default::default() }),
-            Binary::Sub => self.value(&SubOp { lhs, rhs, res, ..Default::default() }),
-            Binary::Mul => self.value(&MulOp { lhs, rhs, res, ..Default::default() }),
-            Binary::DivS => self.value(&SDivOp { lhs, rhs, res, ..Default::default() }),
-            Binary::DivU => self.value(&UDivOp { lhs, rhs, res, ..Default::default() }),
-            Binary::RemS => self.value(&SRemOp { lhs, rhs, res, ..Default::default() }),
-            Binary::RemU => self.value(&URemOp { lhs, rhs, res, ..Default::default() }),
-            Binary::And => self.value(&AndOp { lhs, rhs, res, ..Default::default() }),
-            Binary::Or => self.value(&OrOp { lhs, rhs, res, ..Default::default() }),
-            Binary::Xor => self.value(&XOrOp { lhs, rhs, res, ..Default::default() }),
-            Binary::Shl => self.value(&ShlOp { lhs, rhs, res, ..Default::default() }),
-            Binary::ShrS => self.value(&AShrOp { lhs, rhs, res, ..Default::default() }),
-            Binary::ShrU => self.value(&LShrOp { lhs, rhs, res, ..Default::default() }),
-            Binary::FAdd => self.value(&FAddOp { lhs, rhs, res, ..Default::default() }),
-            Binary::FSub => self.value(&FSubOp { lhs, rhs, res, ..Default::default() }),
-            Binary::FMul => self.value(&FMulOp { lhs, rhs, res, ..Default::default() }),
-            Binary::FDiv => self.value(&FDivOp { lhs, rhs, res, ..Default::default() }),
-            Binary::Minimum => self.value(&MinimumOp { a: lhs, b: rhs, res, ..Default::default() }),
-            Binary::Maximum => self.value(&MaximumOp { a: lhs, b: rhs, res, ..Default::default() }),
-        }
+    /// The zeros above the highest bit that is set, and below the lowest one; of 0 the width.
+    pub(crate) fn clz(&mut self, in_: ValueId) -> ValueId {
+        let (res, is_zero_poison) = (self.ty(in_), self.ctx.attr(AttrData::Bool(false)));
+        self.value(&CountLeadingZerosOp { in_, is_zero_poison, res, ..Default::default() })
     }
 
-    pub(crate) fn unary(&mut self, op: Unary, in_: ValueId) -> ValueId {
-        let res = self.ty(in_);
-        // Of 0 they give the width
-        let is_zero_poison = self.ctx.attr(AttrData::Bool(false));
-        match op {
-            Unary::Sqrt => self.value(&SqrtOp { in_, res, ..Default::default() }),
-            Unary::Ceil => self.value(&FCeilOp { in_, res, ..Default::default() }),
-            Unary::Floor => self.value(&FFloorOp { in_, res, ..Default::default() }),
-            Unary::Trunc => self.value(&FTruncOp { in_, res, ..Default::default() }),
-            Unary::RoundEven => self.value(&RoundEvenOp { in_, res, ..Default::default() }),
-            Unary::Clz => self.value(&CountLeadingZerosOp { in_, is_zero_poison, res, ..Default::default() }),
-            Unary::Ctz => self.value(&CountTrailingZerosOp { in_, is_zero_poison, res, ..Default::default() }),
-        }
-    }
-
-    pub(crate) fn convert(&mut self, op: Convert, arg: ValueId, res: Ty) -> ValueId {
-        match op {
-            Convert::Trunc => self.value(&TruncOp { arg, res, ..Default::default() }),
-            Convert::SExt => self.value(&SExtOp { arg, res, ..Default::default() }),
-            Convert::ZExt => self.value(&ZExtOp { arg, res, ..Default::default() }),
-            Convert::SignedToFloat => self.value(&SIToFPOp { arg, res, ..Default::default() }),
-            Convert::UnsignedToFloat => self.value(&UIToFPOp { arg, res, ..Default::default() }),
-            Convert::FloatTrunc => self.value(&FPTruncOp { arg, res, ..Default::default() }),
-            Convert::FloatExt => self.value(&FPExtOp { arg, res, ..Default::default() }),
-            Convert::FloatToSigned => self.value(&FPToSIOp { arg, res, ..Default::default() }),
-            Convert::FloatToUnsigned => self.value(&FPToUIOp { arg, res, ..Default::default() }),
-            Convert::Bits => self.value(&BitcastOp { arg, res, ..Default::default() }),
-        }
+    pub(crate) fn ctz(&mut self, in_: ValueId) -> ValueId {
+        let (res, is_zero_poison) = (self.ty(in_), self.ctx.attr(AttrData::Bool(false)));
+        self.value(&CountTrailingZerosOp { in_, is_zero_poison, res, ..Default::default() })
     }
 
     pub(crate) fn icmp(&mut self, predicate: ICmpPredicate, lhs: ValueId, rhs: ValueId) -> ValueId {
@@ -264,3 +169,57 @@ impl<'c> Unit<'c> {
         self.op(&ReturnOp { arg: vec![word], ..Default::default() });
     }
 }
+
+/// Ops that give a value: of their operands' type, or at the type they are told.
+macro_rules! ops {
+    ({ $($name:ident: $op:ident($($x:ident),*);)* } as { $($to:ident: $convert:ident;)* }) => {
+        impl Unit<'_> {
+            $(pub(crate) fn $name(&mut self, $($x: ValueId),*) -> ValueId {
+                let res = [$(self.ty($x)),*][0];
+                self.value(&$op { $($x,)* res, ..Default::default() })
+            })*
+
+            $(pub(crate) fn $to(&mut self, arg: ValueId, res: Ty) -> ValueId {
+                self.value(&$convert { arg, res, ..Default::default() })
+            })*
+        }
+    };
+}
+
+ops!({
+    add: AddOp(lhs, rhs);
+    sub: SubOp(lhs, rhs);
+    mul: MulOp(lhs, rhs);
+    div_s: SDivOp(lhs, rhs);
+    div_u: UDivOp(lhs, rhs);
+    rem_s: SRemOp(lhs, rhs);
+    rem_u: URemOp(lhs, rhs);
+    and: AndOp(lhs, rhs);
+    or: OrOp(lhs, rhs);
+    xor: XOrOp(lhs, rhs);
+    shl: ShlOp(lhs, rhs);
+    shr_s: AShrOp(lhs, rhs);
+    shr_u: LShrOp(lhs, rhs);
+    fadd: FAddOp(lhs, rhs);
+    fsub: FSubOp(lhs, rhs);
+    fmul: FMulOp(lhs, rhs);
+    fdiv: FDivOp(lhs, rhs);
+    minimum: MinimumOp(a, b);
+    maximum: MaximumOp(a, b);
+    sqrt: SqrtOp(in_);
+    ceil: FCeilOp(in_);
+    floor: FFloorOp(in_);
+    ftrunc: FTruncOp(in_);
+    round_even: RoundEvenOp(in_);
+} as {
+    trunc: TruncOp;
+    sext: SExtOp;
+    zext: ZExtOp;
+    signed_to_float: SIToFPOp;
+    unsigned_to_float: UIToFPOp;
+    float_trunc: FPTruncOp;
+    float_ext: FPExtOp;
+    float_to_signed: FPToSIOp;
+    float_to_unsigned: FPToUIOp;
+    bitcast: BitcastOp;
+});

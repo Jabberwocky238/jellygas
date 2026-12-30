@@ -9,7 +9,7 @@ use mliruno::target::{ExitType, ExitValue};
 use crate::graph::{Graph, Language};
 use crate::op::{Access, B, Binary, Compare, Convert, Fs, Op, Overflowing, Rep, Unary, V};
 use crate::order::Order;
-use crate::unit::{self, Unit as Out};
+use crate::unit::Unit as Out;
 
 /// What machine code shares with the runtime. Its address is the first word of every function; the embedder's own state can follow it.
 #[repr(C)]
@@ -91,6 +91,9 @@ impl Exit {
 }
 
 type Lowering<T> = Result<T, String>;
+
+/// An op of two operands.
+type Two<'c> = fn(&mut Out<'c>, ValueId, ValueId) -> ValueId;
 
 /// A block to go to, with its arguments.
 type Edge = (BlockId, Vec<ValueId>);
@@ -255,7 +258,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             }
             rep => {
                 let x = self.int(Self::integer(rep), bits);
-                if Self::is_float(rep) { Ok(self.out.convert(unit::Convert::Bits, x, Self::ty(rep)?)) } else { Ok(x) }
+                if Self::is_float(rep) { Ok(self.out.bitcast(x, Self::ty(rep)?)) } else { Ok(x) }
             }
         }
     }
@@ -263,19 +266,19 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
     /// The bits of `x` at another type.
     fn bits(&mut self, x: ValueId, from: Rep, to: Rep) -> Lowering<ValueId> {
         let (fi, ti) = (Self::integer(from), Self::integer(to));
-        let mut x = if from == Rep::F32 || from == Rep::F64 { self.out.convert(unit::Convert::Bits, x, Self::ty(fi)?) } else { x };
+        let mut x = if from == Rep::F32 || from == Rep::F64 { self.out.bitcast(x, Self::ty(fi)?) } else { x };
         x = match (fi, ti) {
             _ if fi == ti => x,
-            (Rep::I64, Rep::I32) => self.out.convert(unit::Convert::Trunc, x, Ty::I32),
-            (Rep::Bool | Rep::I32, Rep::I32 | Rep::I64) => self.out.convert(unit::Convert::ZExt, x, Self::ty(ti)?),
+            (Rep::I64, Rep::I32) => self.out.trunc(x, Ty::I32),
+            (Rep::Bool | Rep::I32, Rep::I32 | Rep::I64) => self.out.zext(x, Self::ty(ti)?),
             (_, Rep::Bool) => {
                 let (one, zero) = (self.int(fi, 1), self.int(fi, 0));
-                let low = self.out.binary(unit::Binary::And, x, one);
+                let low = self.out.and(x, one);
                 self.out.icmp(ICmpPredicate::Ne, low, zero)
             }
             _ => return Err(format!("the bits of {from:?} as {to:?}")),
         };
-        if Self::is_float(to) { Ok(self.out.convert(unit::Convert::Bits, x, Self::ty(to)?)) } else { Ok(x) }
+        if Self::is_float(to) { Ok(self.out.bitcast(x, Self::ty(to)?)) } else { Ok(x) }
     }
 
     /// The value `v` as a word.
@@ -325,7 +328,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         let p = self.address(p, offset)?;
         let mut x = self.out.load(p, memory, false);
         if memory != Self::ty(wide)? {
-            x = self.out.convert(if access.signed { unit::Convert::SExt } else { unit::Convert::ZExt }, x, Self::ty(wide)?);
+            x = if access.signed { self.out.sext(x, Self::ty(wide)?) } else { self.out.zext(x, Self::ty(wide)?) };
         }
         if rep == Rep::Bool { self.bits(x, wide, rep) } else { Ok(x) }
     }
@@ -338,7 +341,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             x = self.bits(x, rep, Rep::I32)?;
         }
         if memory != self.out.ty(x) {
-            x = self.out.convert(unit::Convert::Trunc, x, memory);
+            x = self.out.trunc(x, memory);
         }
         let p = self.address(p, offset)?;
         self.out.store(x, p);
@@ -414,7 +417,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             }
             Op::Charge(n) => {
                 let (left, n) = (self.field(offset_of!(Context, budget), false)?, self.int(Rep::I64, u64::from(*n)));
-                let left = self.out.binary(unit::Binary::Sub, left, n);
+                let left = self.out.sub(left, n);
                 self.set_field(offset_of!(Context, budget), left)?;
                 return Ok(None);
             }
@@ -465,55 +468,54 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
     }
 
     fn binary(&mut self, op: Binary, a: V, b: V) -> Lowering<ValueId> {
-        use unit::Binary as M;
         let rep = self.rep(a);
         let (x, y) = (self.value(a)?, self.value(b)?);
         let float = Self::is_float(rep);
-        let m = match op {
-            Binary::Add => [M::Add, M::FAdd],
-            Binary::Sub => [M::Sub, M::FSub],
-            Binary::Mul => [M::Mul, M::FMul],
-            Binary::Div => [M::DivS, M::FDiv],
+        let m: [Two<'c>; 2] = match op {
+            Binary::Add => [Out::add, Out::fadd],
+            Binary::Sub => [Out::sub, Out::fsub],
+            Binary::Mul => [Out::mul, Out::fmul],
+            Binary::Div => [Out::div_s, Out::fdiv],
             Binary::Min | Binary::Max if !float => {
                 let less = self.out.icmp(ICmpPredicate::Slt, x, y);
                 let (x, y) = if op == Binary::Min { (x, y) } else { (y, x) };
                 return Ok(self.out.select(less, x, y));
             }
-            Binary::Min => [M::Minimum; 2],
-            Binary::Max => [M::Maximum; 2],
+            Binary::Min => [Out::minimum; 2],
+            Binary::Max => [Out::maximum; 2],
             Binary::CopySign if float => {
                 let it = Self::integer(rep);
                 let (x, y) = (self.bits(x, rep, it)?, self.bits(y, rep, it)?);
                 let (magnitude, sign) = (self.int(it, !Self::sign(it)), self.int(it, Self::sign(it)));
-                let (x, y) = (self.out.binary(M::And, x, magnitude), self.out.binary(M::And, y, sign));
-                let x = self.out.binary(M::Or, x, y);
+                let (x, y) = (self.out.and(x, magnitude), self.out.and(y, sign));
+                let x = self.out.or(x, y);
                 return self.bits(x, it, rep);
             }
             _ if float => return Err(format!("{op:?} of {rep:?}")),
-            Binary::DivU => [M::DivU; 2],
-            Binary::Rem => [M::RemS; 2],
-            Binary::RemU => [M::RemU; 2],
-            Binary::And => [M::And; 2],
-            Binary::Or => [M::Or; 2],
-            Binary::Xor => [M::Xor; 2],
+            Binary::DivU => [Out::div_u; 2],
+            Binary::Rem => [Out::rem_s; 2],
+            Binary::RemU => [Out::rem_u; 2],
+            Binary::And => [Out::and; 2],
+            Binary::Or => [Out::or; 2],
+            Binary::Xor => [Out::xor; 2],
             Binary::Shl | Binary::Shr | Binary::ShrU => {
                 let n = self.count(b, rep, false)?;
-                let m = match op {
-                    Binary::Shl => M::Shl,
-                    Binary::Shr => M::ShrS,
-                    _ => M::ShrU,
+                let m: Two<'c> = match op {
+                    Binary::Shl => Out::shl,
+                    Binary::Shr => Out::shr_s,
+                    _ => Out::shr_u,
                 };
-                return Ok(self.out.binary(m, x, n));
+                return Ok(m(&mut self.out, x, n));
             }
             Binary::Rotl | Binary::Rotr => {
                 let left = op == Binary::Rotl;
                 let (l, r) = (self.count(b, rep, !left)?, self.count(b, rep, left)?);
-                let (l, r) = (self.out.binary(M::Shl, x, l), self.out.binary(M::ShrU, x, r));
-                return Ok(self.out.binary(M::Or, l, r));
+                let (l, r) = (self.out.shl(x, l), self.out.shr_u(x, r));
+                return Ok(self.out.or(l, r));
             }
             Binary::CopySign => return Err(format!("{op:?} of {rep:?}")),
         };
-        Ok(self.out.binary(m[usize::from(float)], x, y))
+        Ok(m[usize::from(float)](&mut self.out, x, y))
     }
 
     fn sign(integer: Rep) -> u64 {
@@ -529,42 +531,41 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         let mut n = self.value(y)?;
         if back {
             let zero = self.int(rep, 0);
-            n = self.out.binary(unit::Binary::Sub, zero, n);
+            n = self.out.sub(zero, n);
         }
         let mask = self.int(rep, mask);
-        Ok(self.out.binary(unit::Binary::And, n, mask))
+        Ok(self.out.and(n, mask))
     }
 
     /// The result, and whether it does not fit.
     fn overflowing(&mut self, op: Overflowing, a: V, b: V) -> Lowering<(ValueId, ValueId)> {
-        use unit::Binary as M;
         let rep = self.rep(a);
         let (a, b) = (self.value(a)?, self.value(b)?);
-        let m = match op {
-            Overflowing::Add => M::Add,
-            Overflowing::Sub => M::Sub,
-            Overflowing::Mul => M::Mul,
+        let m: Two<'c> = match op {
+            Overflowing::Add => Out::add,
+            Overflowing::Sub => Out::sub,
+            Overflowing::Mul => Out::mul,
         };
         match rep {
             Rep::I32 => {
-                let (a, b) = (self.out.convert(unit::Convert::SExt, a, Ty::I64), self.out.convert(unit::Convert::SExt, b, Ty::I64));
-                let wide = self.out.binary(m, a, b);
-                let x = self.out.convert(unit::Convert::Trunc, wide, Ty::I32);
-                let back = self.out.convert(unit::Convert::SExt, x, Ty::I64);
+                let (a, b) = (self.out.sext(a, Ty::I64), self.out.sext(b, Ty::I64));
+                let wide = m(&mut self.out, a, b);
+                let x = self.out.trunc(wide, Ty::I32);
+                let back = self.out.sext(x, Ty::I64);
                 Ok((x, self.out.icmp(ICmpPredicate::Ne, back, wide)))
             }
             // The sign is wrong: of a sum, neither operand's; of a difference, not `a`'s, and `b` has the other
             Rep::I64 if op != Overflowing::Mul => {
-                let x = self.out.binary(m, a, b);
-                let from_a = self.out.binary(M::Xor, a, x);
-                let from_b = if op == Overflowing::Add { self.out.binary(M::Xor, b, x) } else { self.out.binary(M::Xor, a, b) };
-                let (both, zero) = (self.out.binary(M::And, from_a, from_b), self.int(rep, 0));
+                let x = m(&mut self.out, a, b);
+                let from_a = self.out.xor(a, x);
+                let from_b = if op == Overflowing::Add { self.out.xor(b, x) } else { self.out.xor(a, b) };
+                let (both, zero) = (self.out.and(from_a, from_b), self.int(rep, 0));
                 Ok((x, self.out.icmp(ICmpPredicate::Slt, both, zero)))
             }
             Rep::I64 => {
-                let x = self.out.binary(M::Mul, a, b);
+                let x = self.out.mul(a, b);
                 let (high, sign) = (self.high(a, b), self.int(rep, 63));
-                let sign = self.out.binary(M::ShrS, x, sign);
+                let sign = self.out.shr_s(x, sign);
                 Ok((x, self.out.icmp(ICmpPredicate::Ne, high, sign)))
             }
             _ => Err(format!("overflowing {op:?} of {rep:?}")),
@@ -573,19 +574,18 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
 
     /// The high half of the product of two signed 64-bit integers, from those of their halves: no op of `llvm` gives it.
     fn high(&mut self, a: ValueId, b: ValueId) -> ValueId {
-        use unit::Binary as M;
         let (half, low) = (self.int(Rep::I64, 32), self.int(Rep::I64, 0xFFFF_FFFF));
         let out = &mut self.out;
-        let (a0, a1) = (out.binary(M::And, a, low), out.binary(M::ShrS, a, half));
-        let (b0, b1) = (out.binary(M::And, b, low), out.binary(M::ShrS, b, half));
-        let (x, y, z, w) = (out.binary(M::Mul, a0, b0), out.binary(M::Mul, a1, b0), out.binary(M::Mul, a0, b1), out.binary(M::Mul, a1, b1));
-        let carry = out.binary(M::ShrU, x, half);
-        let t = out.binary(M::Add, y, carry);
-        let (t0, t1) = (out.binary(M::And, t, low), out.binary(M::ShrS, t, half));
-        let u = out.binary(M::Add, t0, z);
-        let u = out.binary(M::ShrS, u, half);
-        let sum = out.binary(M::Add, w, t1);
-        out.binary(M::Add, sum, u)
+        let (a0, a1) = (out.and(a, low), out.shr_s(a, half));
+        let (b0, b1) = (out.and(b, low), out.shr_s(b, half));
+        let (x, y, z, w) = (out.mul(a0, b0), out.mul(a1, b0), out.mul(a0, b1), out.mul(a1, b1));
+        let carry = out.shr_u(x, half);
+        let t = out.add(y, carry);
+        let (t0, t1) = (out.and(t, low), out.shr_s(t, half));
+        let u = out.add(t0, z);
+        let u = out.shr_s(u, half);
+        let sum = out.add(w, t1);
+        out.add(sum, u)
     }
 
     fn compare(&mut self, op: Compare, a: V, b: V) -> Lowering<ValueId> {
@@ -616,8 +616,6 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
     }
 
     fn unary(&mut self, op: Unary, a: V) -> Lowering<ValueId> {
-        use unit::Binary as M;
-        use unit::Unary as U;
         let rep = self.rep(a);
         let x = self.value(a)?;
         let float = Self::is_float(rep);
@@ -626,27 +624,26 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             Unary::Neg | Unary::Abs if float => {
                 // On the bits: a NaN keeps its payload
                 let i = self.bits(x, rep, it)?;
-                let (m, mask) = if op == Unary::Neg { (M::Xor, Self::sign(it)) } else { (M::And, !Self::sign(it)) };
-                let mask = self.int(it, mask);
-                let i = self.out.binary(m, i, mask);
+                let mask = self.int(it, if op == Unary::Neg { Self::sign(it) } else { !Self::sign(it) });
+                let i = if op == Unary::Neg { self.out.xor(i, mask) } else { self.out.and(i, mask) };
                 self.bits(i, it, rep)?
             }
             Unary::Neg | Unary::Abs => {
                 let zero = self.int(rep, 0);
-                let minus = self.out.binary(M::Sub, zero, x);
+                let minus = self.out.sub(zero, x);
                 if op == Unary::Neg {
                     return Ok(minus);
                 }
                 let negative = self.out.icmp(ICmpPredicate::Slt, x, zero);
                 self.out.select(negative, minus, x)
             }
-            Unary::Sqrt if float => self.out.unary(U::Sqrt, x),
-            Unary::Ceil if float => self.out.unary(U::Ceil, x),
-            Unary::Floor if float => self.out.unary(U::Floor, x),
-            Unary::Trunc if float => self.out.unary(U::Trunc, x),
-            Unary::Nearest if float => self.out.unary(U::RoundEven, x),
-            Unary::Clz if !float => self.out.unary(U::Clz, x),
-            Unary::Ctz if !float => self.out.unary(U::Ctz, x),
+            Unary::Sqrt if float => self.out.sqrt(x),
+            Unary::Ceil if float => self.out.ceil(x),
+            Unary::Floor if float => self.out.floor(x),
+            Unary::Trunc if float => self.out.ftrunc(x),
+            Unary::Nearest if float => self.out.round_even(x),
+            Unary::Clz if !float => self.out.clz(x),
+            Unary::Ctz if !float => self.out.ctz(x),
             Unary::Popcnt if !float => self.popcount(x, rep),
             Unary::Sext8 | Unary::Sext16 | Unary::Sext32 if !float => {
                 let narrow = match op {
@@ -655,8 +652,8 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                     _ if rep == Rep::I32 => return Ok(x),
                     _ => Ty::I32,
                 };
-                let low = self.out.convert(unit::Convert::Trunc, x, narrow);
-                self.out.convert(unit::Convert::SExt, low, Self::ty(rep)?)
+                let low = self.out.trunc(x, narrow);
+                self.out.sext(low, Self::ty(rep)?)
             }
             _ => return Err(format!("{op:?} of {rep:?}")),
         })
@@ -664,40 +661,38 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
 
     /// The set bits of `x`, in a few shifts and masks: A64 has no scalar `cnt`.
     fn popcount(&mut self, x: ValueId, rep: Rep) -> ValueId {
-        use unit::Binary as M;
-        let step = |me: &mut Self, m, x, k| {
+        let step = |me: &mut Self, m: Two<'c>, x, k| {
             let k = me.int(rep, k);
-            me.out.binary(m, x, k)
+            m(&mut me.out, x, k)
         };
-        let pairs = step(self, M::ShrU, x, 1);
-        let pairs = step(self, M::And, pairs, 0x5555_5555_5555_5555);
-        let x = self.out.binary(M::Sub, x, pairs);
-        let (low, high) = (step(self, M::And, x, 0x3333_3333_3333_3333), step(self, M::ShrU, x, 2));
-        let high = step(self, M::And, high, 0x3333_3333_3333_3333);
-        let x = self.out.binary(M::Add, low, high);
-        let high = step(self, M::ShrU, x, 4);
-        let x = self.out.binary(M::Add, x, high);
-        let x = step(self, M::And, x, 0x0F0F_0F0F_0F0F_0F0F);
-        let x = step(self, M::Mul, x, 0x0101_0101_0101_0101);
-        step(self, M::ShrU, x, if rep == Rep::I32 { 24 } else { 56 })
+        let pairs = step(self, Out::shr_u, x, 1);
+        let pairs = step(self, Out::and, pairs, 0x5555_5555_5555_5555);
+        let x = self.out.sub(x, pairs);
+        let (low, high) = (step(self, Out::and, x, 0x3333_3333_3333_3333), step(self, Out::shr_u, x, 2));
+        let high = step(self, Out::and, high, 0x3333_3333_3333_3333);
+        let x = self.out.add(low, high);
+        let high = step(self, Out::shr_u, x, 4);
+        let x = self.out.add(x, high);
+        let x = step(self, Out::and, x, 0x0F0F_0F0F_0F0F_0F0F);
+        let x = step(self, Out::mul, x, 0x0101_0101_0101_0101);
+        step(self, Out::shr_u, x, if rep == Rep::I32 { 24 } else { 56 })
     }
 
     fn convert(&mut self, op: Convert, a: V, to: Rep) -> Lowering<ValueId> {
-        use unit::Convert as M;
         let from = self.rep(a);
         let x = self.value(a)?;
         let (ff, tf) = (Self::is_float(from), Self::is_float(to));
-        let m = match op {
+        let m: fn(&mut Out<'c>, ValueId, Ty) -> ValueId = match op {
             Convert::Bits => return self.bits(x, from, to),
-            Convert::Sext if from == Rep::I32 && to == Rep::I64 => M::SExt,
-            Convert::IntToFloat if !ff && tf => M::SignedToFloat,
-            Convert::UintToFloat if !ff && tf => M::UnsignedToFloat,
+            Convert::Sext if from == Rep::I32 && to == Rep::I64 => Out::sext,
+            Convert::IntToFloat if !ff && tf => Out::signed_to_float,
+            Convert::UintToFloat if !ff && tf => Out::unsigned_to_float,
             Convert::FloatToInt | Convert::FloatToUint if ff && !tf => return self.saturate(x, from, to, op == Convert::FloatToInt),
-            Convert::Float if from == Rep::F64 && to == Rep::F32 => M::FloatTrunc,
-            Convert::Float if from == Rep::F32 && to == Rep::F64 => M::FloatExt,
+            Convert::Float if from == Rep::F64 && to == Rep::F32 => Out::float_trunc,
+            Convert::Float if from == Rep::F32 && to == Rep::F64 => Out::float_ext,
             _ => return Err(format!("{op:?} of {from:?} to {to:?}")),
         };
-        Ok(self.out.convert(m, x, Self::ty(to)?))
+        Ok(m(&mut self.out, x, Self::ty(to)?))
     }
 
     /// The float `x` truncated to an integer: 0 for a NaN and the nearest bound for what does not fit. It is clamped as a float first, so that the result
@@ -717,7 +712,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         let below = self.out.fcmp(FCmpPredicate::Olt, y, min);
         let y = self.out.select(below, min, y);
         let above = self.out.fcmp(FCmpPredicate::Ogt, y, max);
-        let r = self.out.convert(if signed { unit::Convert::FloatToSigned } else { unit::Convert::FloatToUnsigned }, y, Self::ty(to)?);
+        let r = if signed { self.out.float_to_signed(y, Self::ty(to)?) } else { self.out.float_to_unsigned(y, Self::ty(to)?) };
         let top = self.int(to, u64::MAX >> (64 - magnitude));
         Ok(self.out.select(above, top, r))
     }

@@ -63,8 +63,6 @@ pub enum Belief {
 #[derive(Debug)]
 pub struct Plain;
 
-const WORD: Access = Access { bytes: 8, signed: false, anywhere: false };
-
 impl Language for Plain {
     type Node = Is;
     type Func = u32;
@@ -209,7 +207,7 @@ impl<'m> PlainFunction<'m> {
             return h.push(Op::Bits(self.program.global(g)), ty);
         }
         let at = h.push(Op::Bits(self.program.global_address(g)), Rep::I64);
-        let word = h.push(Op::Load(WORD, at, 0), Rep::I64);
+        let word = h.push(Op::Load(Access::WORD, at, 0), Rep::I64);
         if ty == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), ty) }
     }
 
@@ -224,7 +222,7 @@ impl<'m> PlainFunction<'m> {
             h.push(Op::Check(same, true, fs), Rep::None);
         } else {
             let at = h.push(Op::Bits(self.program.global_address(g)), Rep::I64);
-            h.push(Op::Store(WORD, at, 0, x), Rep::None);
+            h.push(Op::Store(Access::WORD, at, 0, x), Rep::None);
         }
     }
 
@@ -317,7 +315,7 @@ impl<'m> Source for PlainFunction<'m> {
 
     fn write(&self, h: &mut Cursor<'_, 'm>, address: V, offset: i32, value: V) -> Result<(), String> {
         let word = Self::word(h, value);
-        h.push(Op::Store(WORD, address, offset, word), Rep::None);
+        h.push(Op::Store(Access::WORD, address, offset, word), Rep::None);
         Ok(())
     }
 
@@ -381,7 +379,7 @@ impl<'m> Source for PlainFunction<'m> {
                             v
                         } else {
                             h.flush()?;
-                            let word = h.push(Op::Load(WORD, o, Heap::offset(n as usize)?), Rep::I64);
+                            let word = h.push(Op::Load(Access::WORD, o, Heap::offset(n as usize)?), Rep::I64);
                             Self::as_type(h, word, ty)
                         }
                     }

@@ -325,7 +325,7 @@ pub(crate) enum Kind {
     Write,
 }
 
-const TYPES: [Rep; 4] = [Rep::I32, Rep::I64, Rep::F32, Rep::F64];
+pub(crate) const TYPES: [Rep; 4] = [Rep::I32, Rep::I64, Rep::F32, Rep::F64];
 const CONDS: [Compare; 6] = [Compare::Eq, Compare::Ne, Compare::Lt, Compare::LtU, Compare::Le, Compare::LeU];
 const WIDTHS: [(u8, bool); 7] = [(1, true), (1, false), (2, true), (2, false), (4, true), (4, false), (8, false)];
 const MODES: [Unary; 4] = [Unary::Ceil, Unary::Floor, Unary::Trunc, Unary::Nearest];

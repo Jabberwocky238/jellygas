@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::mem::offset_of;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use functable::{Executor, Scope, SingleThreadExecutor};
@@ -179,8 +179,6 @@ struct Shared {
     engine: *const (),
 }
 
-const WORD: Access = Access { bytes: 8, signed: false, anywhere: false };
-
 /// Calls between functions in machine code: words by way of the context.
 #[derive(Clone, Copy, Debug)]
 pub struct Link {
@@ -201,7 +199,7 @@ impl Link {
     /// The `i`-th word a function or loop is entered with, as a value of type `rep`.
     pub fn given<S: Source>(self, h: &mut Here<'_, S>, i: usize, rep: Rep) -> Result<V, String> {
         let cx = h.push(Op::Param(0), Rep::I64);
-        let word = h.push(Op::Load(WORD, cx, Self::value(i)?), Rep::I64);
+        let word = h.push(Op::Load(Access::WORD, cx, Self::value(i)?), Rep::I64);
         Ok(if rep == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), rep) })
     }
 
@@ -213,11 +211,11 @@ impl Link {
         let cx = h.push(Op::Param(0), Rep::I64);
         for (i, &a) in args.iter().enumerate() {
             let word = if h.graph().inst(a).rep == Rep::I64 { a } else { h.push(Op::Convert(Convert::Bits, a), Rep::I64) };
-            h.push(Op::Store(WORD, cx, Self::value(i)?, word), Rep::None);
+            h.push(Op::Store(Access::WORD, cx, Self::value(i)?, word), Rep::None);
         }
         let [code, f, level] = [self.call as u64, f.into(), h.level().into()].map(|x| h.push(Op::Bits(x), Rep::I64));
         let x = h.push(Op::Call(code, vec![cx, f, level]), rep);
-        let leave = h.push(Op::Load(WORD, cx, Self::field(offset_of!(Shared, leave))), Rep::I64);
+        let leave = h.push(Op::Load(Access::WORD, cx, Self::field(offset_of!(Shared, leave))), Rep::I64);
         let none = h.push(Op::Bits(0), Rep::I64);
         let fine = h.push(Op::Compare(Compare::Eq, leave, none), Rep::Bool);
         h.push(Op::Check(fine, true, after), Rep::None);
@@ -228,7 +226,7 @@ impl Link {
     pub fn room<S: Source>(self, h: &mut Here<'_, S>) {
         let fs = h.state();
         let cx = h.push(Op::Param(0), Rep::I64);
-        let depth = h.push(Op::Load(WORD, cx, Self::field(offset_of!(Shared, depth))), Rep::I64);
+        let depth = h.push(Op::Load(Access::WORD, cx, Self::field(offset_of!(Shared, depth))), Rep::I64);
         let last = h.push(Op::Bits(MAX_DEPTH - u64::from(h.level())), Rep::I64);
         let fits = h.push(Op::Compare(Compare::LtU, depth, last), Rep::Bool);
         h.push(Op::Check(fits, true, fs), Rep::None);
@@ -297,18 +295,23 @@ struct Made<L: Language> {
 struct Unit {
     /// How often it was entered or jumped back in the interpreter.
     heat: u32,
-    entry: Option<Entry>,
-    /// By instruction: machine code to go over to where a loop comes round.
-    loops: BTreeMap<u32, Entry>,
-    /// Where it is being compiled to be entered.
-    waits: BTreeSet<u32>,
-    /// Where it could not be compiled to be entered.
-    refused: BTreeSet<u32>,
+    /// By instruction: 0 where it is entered, else where a loop comes round.
+    places: BTreeMap<u32, Place>,
+}
+
+/// What there is of the machine code to enter somewhere.
+#[derive(Clone, Copy)]
+enum Place {
+    Ready(Entry),
+    /// It is being made.
+    Waits,
+    /// It could not be made.
+    Refused,
 }
 
 impl Unit {
     fn entry(&self, pc: u32) -> Option<Entry> {
-        if pc == 0 { self.entry } else { self.loops.get(&pc).copied() }
+        if let Some(Place::Ready(entry)) = self.places.get(&pc) { Some(*entry) } else { None }
     }
 }
 
@@ -336,8 +339,6 @@ pub struct Engine<'b, I: Interpreter, P> {
     made: RefCell<BTreeMap<Number, Made<I::Language>>>,
     /// The machine code, also what is on its way, that is right only as long as something holds.
     relying: RefCell<BTreeMap<Assumption<I>, Vec<Number>>>,
-    /// On its way, and for nothing: something it relies on holds no more.
-    outdated: RefCell<BTreeSet<Number>>,
     /// The machine code that has not returned yet, the innermost last, and whether it is outdated.
     running: RefCell<Vec<(Number, bool)>>,
     /// Why `Shared::leave` is not 0: the trap, or else what the call has given.
@@ -368,7 +369,6 @@ where
             next: Cell::new(0),
             made: RefCell::default(),
             relying: RefCell::default(),
-            outdated: RefCell::default(),
             running: RefCell::default(),
             trap: Cell::new(None),
             result: Cell::new(0),
@@ -399,7 +399,7 @@ where
 
     /// How many functions and loops there is machine code of.
     pub fn compiled(&self) -> usize {
-        self.units.borrow().iter().map(|u| u.loops.len() + usize::from(u.entry.is_some())).sum()
+        self.units.borrow().iter().flat_map(|u| u.places.values()).filter(|p| matches!(p, Place::Ready(_))).count()
     }
 
     /// Has functions run as machine code: each from its start where its `pc` is 0, else from where a jump back goes to that instruction. An error says what
@@ -440,17 +440,12 @@ where
         self.made.borrow_mut().insert(number, Made { f, graph, left: BTreeMap::new() });
         // SAFETY: that is how it was compiled
         let entry = Entry { run: unsafe { core::mem::transmute::<*const u8, extern "C" fn(*mut Shared) -> u64>(entry) }, number };
-        let unit = &mut self.units.borrow_mut()[f as usize];
-        if pc == 0 {
-            unit.entry = Some(entry);
-        } else {
-            unit.loops.insert(pc, entry);
-        }
+        self.units.borrow_mut()[f as usize].places.insert(pc, Place::Ready(entry));
         Ok(())
     }
 
     fn refuse(&self, f: u32, pc: u32) {
-        self.units.borrow_mut()[f as usize].refused.insert(pc);
+        self.units.borrow_mut()[f as usize].places.entry(pc).or_insert(Place::Refused);
     }
 
     /// Whether the code of this number is there to rely on what its graph does.
@@ -469,12 +464,13 @@ where
     /// Takes over what was made in the background.
     fn take_over(&self) {
         for job in self.done.empty() {
-            self.units.borrow_mut()[job.f as usize].waits.remove(&job.pc);
-            // One there is no code for is interpreted; one that is outdated is asked for again
-            if self.outdated.borrow_mut().remove(&job.host.first) {
-                self.relies(&job.graph, job.host.first, false);
-            } else {
+            let number = job.host.first;
+            self.units.borrow_mut()[job.f as usize].places.retain(|&pc, p| pc != job.pc || !matches!(p, Place::Waits));
+            // One there is no code for is interpreted; one that relied on what holds no more is asked for again
+            if job.graph.assumed().iter().all(|a| self.relying.borrow().get(a).is_some_and(|all| all.contains(&number))) {
                 let _ = self.install(job);
+            } else {
+                self.relies(&job.graph, number, false);
             }
         }
     }
@@ -483,22 +479,14 @@ where
     pub fn invalidate(&self, a: &Assumption<I>) {
         let numbers = self.relying.borrow_mut().remove(a).unwrap_or_default();
         for number in numbers {
-            if self.made.borrow().contains_key(&number) {
-                self.outdate(number);
-            } else {
-                self.outdated.borrow_mut().insert(number);
-            }
+            self.outdate(number);
         }
     }
 
-    /// Nothing enters the code any more.
+    /// Nothing enters the code any more, when it is made already.
     fn outdate(&self, number: Number) {
-        let is = |e: &Entry| e.number == number;
-        if let Some(made) = self.made.borrow().get(&number) {
-            let unit = &mut self.units.borrow_mut()[made.f as usize];
-            unit.entry = unit.entry.filter(|e| !is(e));
-            unit.loops.retain(|_, e| !is(e));
-        }
+        let Some(f) = self.made.borrow().get(&number).map(|made| made.f) else { return };
+        self.units.borrow_mut()[f as usize].places.retain(|_, p| !matches!(p, Place::Ready(e) if e.number == number));
         let mut runs = false;
         for x in self.running.borrow_mut().iter_mut().filter(|x| x.0 == number) {
             x.1 = true;
@@ -579,13 +567,13 @@ where
                 return Some(entry);
             }
             unit.heat = unit.heat.saturating_add(u32::from(pc == 0));
-            if self.policy.heat().is_none_or(|n| unit.heat < n) || unit.refused.contains(&pc) || unit.waits.contains(&pc) {
+            if self.policy.heat().is_none_or(|n| unit.heat < n) || unit.places.contains_key(&pc) {
                 return None;
             }
         }
         if let Some(background) = self.background {
             let mut job = self.job(f, pc).ok()?;
-            self.units.borrow_mut()[f as usize].waits.insert(pc);
+            self.units.borrow_mut()[f as usize].places.insert(pc, Place::Waits);
             let (backend, done) = (self.backend, Arc::clone(&self.done));
             background.run(Box::new(move || {
                 job.work(backend);
@@ -598,13 +586,19 @@ where
         self.units.borrow()[f as usize].entry(pc)
     }
 
+    /// Goes one function deeper, and has machine code run it if there is some: its result then.
+    fn ready(&self, f: u32, args: &[u64]) -> Result<Option<u64>, I::Trap> {
+        self.deeper()?;
+        let Some(entry) = self.hot(f, 0) else { return Ok(None) };
+        let x = self.native(entry, args);
+        self.back_up();
+        x.map(Some)
+    }
+
     /// Calls a function from outside or from machine code.
     fn invoke(&self, f: u32, args: &[u64]) -> Result<u64, I::Trap> {
-        self.deeper()?;
-        if let Some(entry) = self.hot(f, 0) {
-            let x = self.native(entry, args);
-            self.back_up();
-            return x;
+        if let Some(x) = self.ready(f, args)? {
+            return Ok(x);
         }
         let mut stack = self.stack.borrow_mut();
         let level = stack.depth();
@@ -653,11 +647,8 @@ where
             self.heat(f, fuel - left);
             match event {
                 Event::Return(r) => {
-                    let last = stack.depth() == level + 1;
-                    stack.leave(r, 1);
-                    self.back_up();
-                    if last {
-                        return Ok(stack.take(1).next().expect("the result"));
+                    if let Some(x) = self.leave(&mut stack, level, r) {
+                        return Ok(x);
                     }
                 }
                 Event::Call(g, ret) => {
@@ -686,12 +677,17 @@ where
     /// The fuel at which the frame of `f` that runs with `fuel` has something to ask.
     fn floor(&self, f: u32, fuel: i64) -> i64 {
         let unit = &self.units.borrow()[f as usize];
-        if !unit.loops.is_empty() {
-            return fuel;
+        let mut ask = 0;
+        let mut heat = self.policy.heat();
+        for (&pc, place) in &unit.places {
+            match place {
+                Place::Ready(_) if pc == 0 => {}
+                Place::Ready(_) => return fuel,
+                Place::Waits => ask = ASK,
+                // It is not asked for again and again
+                Place::Refused => heat = None,
+            }
         }
-        // One that was refused somewhere is not asked for again and again
-        let heat = self.policy.heat().filter(|_| unit.refused.is_empty());
-        let ask = if unit.waits.is_empty() { 0 } else { ASK };
         heat.map_or(0, |n| fuel - ask.max(n.saturating_sub(unit.heat).into())).max(0)
     }
 
@@ -702,18 +698,13 @@ where
 
     /// The running frame, at its instruction `pc`, calls `f`.
     fn call(&self, f: u32, args: &[u64], ret: usize, pc: u32) -> Result<(), Raised<I::Trap>> {
-        self.deeper().map_err(|t| (t, pc))?;
-        if let Some(entry) = self.hot(f, 0) {
-            let x = self.native(entry, args);
-            self.back_up();
-            let x = x.map_err(|t| (t, pc))?;
-            let mut stack = self.stack.borrow_mut();
-            stack.registers()[ret] = x;
-            stack.set_pc(pc + 1);
-            return Ok(());
-        }
+        let done = self.ready(f, args).map_err(|t| (t, pc))?;
         let mut stack = self.stack.borrow_mut();
         stack.set_pc(pc + 1);
+        if let Some(x) = done {
+            stack.registers()[ret] = x;
+            return Ok(());
+        }
         stack.call_with(self.frame_of(f), args, ret).expect("a stack without bounds");
         self.charge().map_err(|t| (t, 0))
     }
@@ -726,10 +717,15 @@ where
         let x = self.native(entry, &registers)?;
         let mut stack = self.stack.borrow_mut();
         stack.registers()[0] = x;
+        Ok(self.leave(&mut stack, level, 0))
+    }
+
+    /// The running frame returns what is in register `r`; that, when it was the lowest above `level`.
+    fn leave(&self, stack: &mut Stack<Activation<I::Layout>>, level: usize, r: usize) -> Option<u64> {
         let last = stack.depth() == level + 1;
-        stack.leave(0, 1);
+        stack.leave(r, 1);
         self.back_up();
-        Ok(if last { stack.take(1).next() } else { None })
+        last.then(|| stack.take(1).next().expect("the result"))
     }
 
     /// Drops the running frame, through which a trap goes; where it is in the next one, when that is above `level`.

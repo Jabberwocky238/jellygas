@@ -142,12 +142,9 @@ impl<S: Source> Known<S> {
     }
 }
 
-/// A block without an end yet, and what is known there.
-type Place<S> = (B, Known<S>);
-
-/// A way to an instruction: a block of its own, without an end yet.
-struct Edge<S: Source> {
-    from: B,
+/// The end of a block that has none yet, and what is known there: where code goes on, or a way to an instruction.
+struct Place<S: Source> {
+    at: B,
     known: Known<S>,
 }
 
@@ -190,10 +187,10 @@ struct Act<S: Source> {
     /// The places in that order.
     rank: BTreeMap<u32, usize>,
     /// The ways to the blocks that are not built yet.
-    edges: BTreeMap<u32, Vec<Edge<S>>>,
+    edges: BTreeMap<u32, Vec<Place<S>>>,
     heads: BTreeMap<u32, Head<S>>,
     /// The ways out of a function that is called, with what they return.
-    returns: Vec<(Edge<S>, V)>,
+    returns: Vec<(Place<S>, V)>,
 }
 
 impl<S: Source> Act<S> {
@@ -492,7 +489,7 @@ impl<L: Language> Graph<L> {
             let mut walk = Walk { g: Self::default(), found, again: false, careful: round >= Self::CAREFUL, inlined: 0 };
             let act = Act::new(s, 0, start, &walk.found.stops);
             let known = Known { registers: vec![None; s.registers()], ..Known::default() };
-            walk.run(s, act, start, Self::ENTRY, known, |here| s.enter(here))?;
+            walk.run(s, act, start, Place { at: Self::ENTRY, known }, |here| s.enter(here))?;
             if !walk.again {
                 walk.g.thread();
                 return Ok(walk.g);
@@ -528,43 +525,41 @@ impl<L: Language> Graph<L> {
 }
 
 impl<L: Language> Walk<L> {
-    /// Builds a function that is entered at the end of `at`, where `enter` gives its registers values; the ways it returns by.
+    /// Builds a function that is entered at `place`, where `enter` gives its registers values; the ways it returns by.
     fn run<S: Source<Language = L>>(
         &mut self,
         s: &S,
         mut act: Act<S>,
         start: u32,
-        at: B,
-        known: Known<S>,
+        mut place: Place<S>,
         enter: impl FnOnce(&mut Here<'_, S>) -> Result<(), String>,
-    ) -> Result<Vec<(Edge<S>, V)>, String> {
-        let mut known = known;
-        self.here(s, &act, start, at, &mut known, enter)?;
-        act.settle(start, &mut known);
-        self.charge(&act, at, start, &known);
-        act.edges.entry(start).or_default().push(Edge { from: at, known });
+    ) -> Result<Vec<(Place<S>, V)>, String> {
+        self.here(s, &act, start, &mut place, enter)?;
+        act.settle(start, &mut place.known);
+        self.charge(&act, start, &place);
+        act.edges.entry(start).or_default().push(place);
         let heads = act.loops();
         for b in core::mem::take(&mut act.order) {
             let Some(edges) = act.edges.remove(&b) else { continue };
-            let (at, known) = self.enter(s, &mut act, b, edges, heads.contains(&b))?;
-            self.block(s, &mut act, b, at, known)?;
+            let place = self.enter(s, &mut act, b, edges, heads.contains(&b))?;
+            self.block(s, &mut act, b, place)?;
         }
         // A block came to be reached after its place in the order: some way that was to lead there first does not
         self.again |= !act.edges.is_empty();
         Ok(act.returns)
     }
 
-    /// Has `f` push instructions at the end of `at`.
-    fn here<S: Source<Language = L>, T>(&mut self, s: &S, act: &Act<S>, pc: u32, at: B, known: &mut Known<S>, f: impl FnOnce(&mut Here<'_, S>) -> T) -> T {
-        let mut here = Here { source: s, walk: self, act, known: core::mem::take(known), at, pc, made: Vec::new() };
+    /// Has `f` push instructions at `place`.
+    fn here<S: Source<Language = L>, T>(&mut self, s: &S, act: &Act<S>, pc: u32, place: &mut Place<S>, f: impl FnOnce(&mut Here<'_, S>) -> T) -> T {
+        let mut here = Here { source: s, walk: self, act, known: core::mem::take(&mut place.known), at: place.at, pc, made: Vec::new() };
         let x = f(&mut here);
-        *known = here.known;
+        place.known = here.known;
         x
     }
 
     #[expect(clippy::redundant_closure_for_method_calls, reason = "the method is of one lifetime only")]
-    fn flush<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, pc: u32, at: B, known: &mut Known<S>) -> Result<(), String> {
-        self.here(s, act, pc, at, known, |h| h.flush())
+    fn flush<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, pc: u32, place: &mut Place<S>) -> Result<(), String> {
+        self.here(s, act, pc, place, |h| h.flush())
     }
 
     fn state<S: Source<Language = L>>(&mut self, act: &Act<S>, pc: u32, known: &Known<S>) -> Fs {
@@ -577,46 +572,45 @@ impl<L: Language> Walk<L> {
         s.join(self.g.inst(a).rep, self.g.inst(b).rep).is_some()
     }
 
-    fn charge<S: Source<Language = L>>(&mut self, act: &Act<S>, at: B, to: u32, known: &Known<S>) {
-        let fs = self.state(act, to, known);
-        self.g.push(at, Op::Charge(1), Rep::None);
-        self.g.push(at, Op::Poll(fs), Rep::None);
+    fn charge<S: Source<Language = L>>(&mut self, act: &Act<S>, to: u32, place: &Place<S>) {
+        let fs = self.state(act, to, &place.known);
+        self.g.push(place.at, Op::Charge(1), Rep::None);
+        self.g.push(place.at, Op::Poll(fs), Rep::None);
     }
 
     /// The instructions of the block that starts at `b`.
-    fn block<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, b: u32, mut at: B, mut known: Known<S>) -> Result<(), String> {
+    fn block<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, b: u32, mut place: Place<S>) -> Result<(), String> {
         let mut pc = b;
         loop {
             if self.found.stops.contains(&(act.id, pc)) {
                 // The order of the blocks is of code that ends here, so it does, whatever is known of its values in this round
-                let fs = self.state(act, pc, &known);
-                self.g.push(at, Op::Deopt(fs), Rep::None);
+                let fs = self.state(act, pc, &place.known);
+                self.g.push(place.at, Op::Deopt(fs), Rep::None);
                 return Ok(());
             }
-            let flow = self.here(s, act, pc, at, &mut known, |h| s.translate(h))?;
-            match flow {
+            match self.here(s, act, pc, &mut place, |h| s.translate(h))? {
                 Flow::Next => {}
                 Flow::Inline { callee, args, ret } => {
-                    let Some(on) = self.inline(s, act, pc, Edge { from: at, known }, &callee, &args, ret)? else {
+                    let Some(on) = self.inline(s, act, pc, place, &callee, &args, ret)? else {
                         self.stop(act, pc);
                         return Ok(());
                     };
-                    (at, known) = on;
+                    place = on;
                 }
-                Flow::Jump(t) => return self.go(s, act, pc, at, t, known),
-                Flow::Branch(_, x, y) if x == y => return self.go(s, act, pc, at, x, known),
+                Flow::Jump(t) => return self.go(s, act, pc, t, place),
+                Flow::Branch(_, x, y) if x == y => return self.go(s, act, pc, x, place),
                 Flow::Branch(c, x, y) => {
                     let (yes, no) = (self.g.add_block(), self.g.add_block());
-                    self.g.push(at, Op::Branch(c, yes, no), Rep::None);
-                    self.go(s, act, pc, yes, x, known.clone())?;
-                    return self.go(s, act, pc, no, y, known);
+                    self.g.push(place.at, Op::Branch(c, yes, no), Rep::None);
+                    self.go(s, act, pc, x, Place { at: yes, known: place.known.clone() })?;
+                    return self.go(s, act, pc, y, Place { at: no, known: place.known });
                 }
                 Flow::Return(v) => {
                     if act.caller.is_some() {
-                        act.returns.push((Edge { from: at, known }, v));
+                        act.returns.push((place, v));
                     } else {
-                        let v = self.here(s, act, pc, at, &mut known, |h| h.flush().and_then(|()| h.real(v)))?;
-                        self.g.push(at, Op::Return(v), Rep::None);
+                        let v = self.here(s, act, pc, &mut place, |h| h.flush().and_then(|()| h.real(v)))?;
+                        self.g.push(place.at, Op::Return(v), Rep::None);
                     }
                     return Ok(());
                 }
@@ -626,10 +620,10 @@ impl<L: Language> Walk<L> {
                 }
             }
             if act.rank.contains_key(&(pc + 1)) {
-                return self.go(s, act, pc, at, pc + 1, known);
+                return self.go(s, act, pc, pc + 1, place);
             }
             pc += 1;
-            act.settle(pc, &mut known);
+            act.settle(pc, &mut place.known);
         }
     }
 
@@ -642,11 +636,11 @@ impl<L: Language> Walk<L> {
 
     /// Goes into the function `callee`, which the instruction at `pc` calls; where that goes on, unless it never does.
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
-    fn inline<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, pc: u32, way: Edge<S>, callee: &S, args: &[V], ret: usize) -> Result<Option<Place<S>>, String> {
-        let Edge { from: at, mut known } = way;
+    fn inline<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, pc: u32, mut place: Place<S>, callee: &S, args: &[V], ret: usize) -> Result<Option<Place<S>>, String> {
+        let known = &mut place.known;
         let after = &act.live[pc as usize + 1];
         // The register of the result has the old value where something thrown is caught
-        act.retain(&mut known, |r| r != ret && after.has(r) || act.caught(pc, r));
+        act.retain(known, |r| r != ret && after.has(r) || act.caught(pc, r));
         let next = op::index(self.found.calls.len() + 1);
         let id = *self.found.calls.entry((act.id, pc)).or_insert(next);
         self.inlined += callee.instructions();
@@ -654,8 +648,8 @@ impl<L: Language> Walk<L> {
         let caller = Caller { func: act.func.clone(), pc: pc + 1, ret: act.ret, registers: act.base..base, next: act.caller.clone() };
         let inner = Act { level: act.level + 1, ret: Some(op::index(ret)), caller: Some(Rc::new(caller)), base, ..Act::new(callee, id, 0, &self.found.stops) };
         known.registers.resize(base + callee.registers(), None);
-        let returns = self.run(callee, inner, 0, at, known, |here| callee.enter_inlined(here, args))?;
-        let back = |(mut way, v): (Edge<S>, V)| {
+        let returns = self.run(callee, inner, 0, place, |here| callee.enter_inlined(here, args))?;
+        let back = |(mut way, v): (Place<S>, V)| {
             way.known.registers.truncate(base);
             way.known.registers[act.base + ret] = Some(v);
             act.settle(pc + 1, &mut way.known);
@@ -665,18 +659,18 @@ impl<L: Language> Walk<L> {
         if ways.is_empty() { Ok(None) } else { self.meet(s, act, pc + 1, ways, &[]).map(Some) }
     }
 
-    /// Goes from the end of the instruction at `pc` to the one at `to`.
-    fn go<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, pc: u32, from: B, to: u32, mut known: Known<S>) -> Result<(), String> {
-        act.settle(to, &mut known);
+    /// Goes from `way`, after the instruction at `pc`, to the one at `to`.
+    fn go<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, pc: u32, to: u32, mut way: Place<S>) -> Result<(), String> {
+        act.settle(to, &mut way.known);
         if to <= pc {
-            self.charge(act, from, to, &known);
+            self.charge(act, to, &way);
         }
         let Some(head) = act.heads.get(&to) else {
-            act.edges.entry(to).or_default().push(Edge { from, known });
+            act.edges.entry(to).or_default().push(way);
             return Ok(());
         };
         // Back to a loop's head
-        let Some(objects) = self.carry(s, act, to, from, head, &mut known)? else {
+        let Some(objects) = self.carry(s, act, to, head, &mut way)? else {
             self.found.real.insert((act.id, to));
             // The spots after the registers are others now
             self.found.wider.retain(|k, _| k.2 < Spot::REST);
@@ -685,11 +679,11 @@ impl<L: Language> Walk<L> {
         };
         let mut inputs = Vec::with_capacity(head.phis.len());
         for (i, &(spot, phi)) in head.phis.iter().enumerate() {
-            let v = known.at(Self::carried(&objects, spot)).ok_or_else(|| format!("value {i} is missing on the way to {to}"))?;
+            let v = way.known.at(Self::carried(&objects, spot)).ok_or_else(|| format!("value {i} is missing on the way to {to}"))?;
             let (want, have) = (self.g.inst(phi).rep, self.g.inst(v).rep);
             let joined = s.join(want, have).ok_or_else(|| format!("value {i} is {want:?} and {have:?} at {to}"))?;
             if joined == want {
-                inputs.push(self.convert(s, act, to, from, &mut known, v, want)?);
+                inputs.push(self.convert(s, act, to, &mut way, v, want)?);
             } else {
                 self.found.wider.insert((act.id, to, spot.number(i)), joined);
                 self.again = true;
@@ -699,7 +693,7 @@ impl<L: Language> Walk<L> {
         for (&(_, phi), v) in head.phis.iter().zip(inputs) {
             self.g.phi_mut(phi).expect("a phi").push(v);
         }
-        self.g.push(from, Op::Jump(head.block), Rep::None);
+        self.g.push(way.at, Op::Jump(head.block), Rep::None);
         Ok(())
     }
 
@@ -712,11 +706,11 @@ impl<L: Language> Walk<L> {
     }
 
     /// Which object that is not made on the way back is which at the head, when each round has the same there; what else goes into a phi is made.
-    fn carry<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, from: B, head: &Head<S>, known: &mut Known<S>) -> Result<Option<Vec<(V, V)>>, String> {
+    fn carry<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, head: &Head<S>, way: &mut Place<S>) -> Result<Option<Vec<(V, V)>>, String> {
         if head.known.writes.is_empty() {
-            self.flush(s, act, to, from, known)?;
+            self.flush(s, act, to, way)?;
         }
-        if !head.known.same_writes(known, |a, b| self.fit(s, a, b)) {
+        if !head.known.same_writes(&way.known, |a, b| self.fit(s, a, b)) {
             return Ok(None);
         }
         let mut pairs: Vec<(V, V)> = Vec::new();
@@ -725,7 +719,7 @@ impl<L: Language> Walk<L> {
         work.retain(|x| !matches!(x, Spot::Field(..)));
         while let Some(spot) = work.pop() {
             let Some(h) = head.known.at(spot).and_then(|h| head.known.object(h)) else { continue };
-            let Some(b) = known.at(Self::carried(&pairs, spot)).and_then(|b| known.object(b)) else { return Ok(None) };
+            let Some(b) = way.known.at(Self::carried(&pairs, spot)).and_then(|b| way.known.object(b)) else { return Ok(None) };
             match pairs.iter().find(|x| x.0 == h.id || x.1 == b.id) {
                 Some(&pair) if pair == (h.id, b.id) => {}
                 None if h.kind == b.kind && h.fields.len() == b.fields.len() => {
@@ -737,31 +731,30 @@ impl<L: Language> Walk<L> {
             }
         }
         for &(spot, _) in &head.phis {
-            if let Some(v) = known.at(Self::carried(&pairs, spot)) {
-                self.here(s, act, to, from, known, |h| h.real(v))?;
+            if let Some(v) = way.known.at(Self::carried(&pairs, spot)) {
+                self.here(s, act, to, way, |h| h.real(v))?;
             }
             // It was also, or was in, something that had to be made
-            if pairs.iter().any(|x| known.object(x.1).is_none()) {
+            if pairs.iter().any(|x| way.known.object(x.1).is_none()) {
                 return Ok(None);
             }
         }
         Ok(Some(pairs))
     }
 
-    /// `v` as `to` at the end of block `at`, on the way to `pc`.
-    #[expect(clippy::too_many_arguments, reason = "the parts of a way")]
-    fn convert<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, pc: u32, at: B, known: &mut Known<S>, v: V, to: Rep) -> Result<V, String> {
-        if self.g.inst(v).rep == to {
+    /// `v` as `rep`, on `way` to the instruction `to`.
+    fn convert<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, way: &mut Place<S>, v: V, rep: Rep) -> Result<V, String> {
+        if self.g.inst(v).rep == rep {
             return Ok(v);
         }
-        self.here(s, act, pc, at, known, |h| s.convert(h, v, to))
+        self.here(s, act, to, way, |h| s.convert(h, v, rep))
     }
 
     /// The block of the graph the code at `to` starts in, and what is known there.
-    fn enter<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, to: u32, mut edges: Vec<Edge<S>>, head: bool) -> Result<Place<S>, String> {
+    fn enter<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, to: u32, mut edges: Vec<Place<S>>, head: bool) -> Result<Place<S>, String> {
         if head && (self.careful || self.found.real.contains(&(act.id, to))) {
             for e in &mut edges {
-                self.here(s, act, to, e.from, &mut e.known, |h| {
+                self.here(s, act, to, e, |h| {
                     h.flush()?;
                     while let Some(id) = h.known.objects.first().map(|o| o.id) {
                         h.real(id)?;
@@ -771,10 +764,11 @@ impl<L: Language> Walk<L> {
             }
         }
         let wider: Vec<(usize, Rep)> = self.found.wider.range((act.id, to, 0)..=(act.id, to, usize::MAX)).map(|(k, rep)| (k.2, *rep)).collect();
-        let (before, mut known) = self.meet(s, act, to, edges, &wider)?;
+        let met = self.meet(s, act, to, edges, &wider)?;
         if !head {
-            return Ok((before, known));
+            return Ok(met);
         }
+        let Place { at: before, mut known } = met;
         let state = self.state(act, to, &known);
         let block = self.g.add_block();
         self.g.push(before, Op::Jump(block), Rep::None);
@@ -789,11 +783,11 @@ impl<L: Language> Walk<L> {
         known.facts.retain(Fact::lasts);
         self.g.add_loop(Loop { header: block, preheader: before, state });
         act.heads.insert(to, Head { block, known: known.clone(), phis });
-        Ok((block, known))
+        Ok(Place { at: block, known })
     }
 
     /// One block where these ways meet; each has a value for every register that is read there. One of `wider` is of the type there at least.
-    fn meet<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, mut edges: Vec<Edge<S>>, wider: &[(usize, Rep)]) -> Result<Place<S>, String> {
+    fn meet<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, mut edges: Vec<Place<S>>, wider: &[(usize, Rep)]) -> Result<Place<S>, String> {
         self.unite(s, act, to, &mut edges)?;
         let mut known = edges[0].known.clone();
         known.facts.retain(|f| edges.iter().all(|e| e.known.facts.contains(f)));
@@ -810,35 +804,35 @@ impl<L: Language> Walk<L> {
             if vs.iter().any(|&v| v != vs[0] || self.g.inst(v).rep != rep) {
                 let mut inputs = Vec::with_capacity(vs.len());
                 for (e, v) in edges.iter_mut().zip(vs) {
-                    inputs.push(self.convert(s, act, to, e.from, &mut e.known, v, rep)?);
+                    inputs.push(self.convert(s, act, to, e, v, rep)?);
                 }
                 phis.push((spot, rep, inputs));
             }
         }
         if let [_] = edges[..] {
-            let from = edges.remove(0).from;
+            let at = edges.remove(0).at;
             for (spot, _, inputs) in phis {
                 known.put(spot, inputs[0]);
             }
             // Where only one way leads, no new block is needed
-            return Ok((from, known));
+            return Ok(Place { at, known });
         }
         let block = self.g.add_block();
         for e in &edges {
-            self.g.push(e.from, Op::Jump(block), Rep::None);
+            self.g.push(e.at, Op::Jump(block), Rep::None);
         }
         for (spot, rep, inputs) in phis {
             let phi = self.g.push_phi(block, inputs, rep);
             known.put(spot, phi);
         }
-        Ok((block, known))
+        Ok(Place { at: block, known })
     }
 
     /// Has the ways that meet agree on what is not made and what is put off: every spot has the same object on all of them, or a real value.
-    fn unite<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, edges: &mut [Edge<S>]) -> Result<(), String> {
+    fn unite<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, edges: &mut [Place<S>]) -> Result<(), String> {
         if edges.iter().any(|e| !e.known.same_writes(&edges[0].known, |a, b| self.fit(s, a, b))) {
             for e in &mut *edges {
-                self.flush(s, act, to, e.from, &mut e.known)?;
+                self.flush(s, act, to, e)?;
             }
         }
         if let Some(r) = (0..edges[0].known.registers.len()).find(|&r| edges.iter().any(|e| e.known.registers[r].is_some() != edges[0].known.registers[r].is_some())) {
@@ -857,7 +851,7 @@ impl<L: Language> Walk<L> {
                 }
                 for (e, v) in edges.iter_mut().zip(vs) {
                     if let Some(v) = v.filter(|&v| e.known.object(v).is_some()) {
-                        self.here(s, act, to, e.from, &mut e.known, |h| h.real(v))?;
+                        self.here(s, act, to, e, |h| h.real(v))?;
                         changed = true;
                     }
                 }
