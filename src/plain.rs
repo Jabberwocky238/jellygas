@@ -1,11 +1,12 @@
 //! The engine's bytecode as a language of its builder. Everything in it is an operation of the engine, so it has no nodes.
 
 use crate::build::Here;
-use crate::bytecode::{Function, Insn, Module, R};
+use crate::bytecode::{Function, Insn, R};
 use crate::engine::Link;
 use crate::graph::Language;
 use crate::heap::Heap;
-use crate::op::{Access, Binary, Compare, Convert, Effect, Fs, Node, Op, Rep, V};
+use crate::op::{Access, Binary, Compare, Convert, Effect, Fs, Node, Op, Overflowing, Rep, V};
+use crate::program::Program;
 use crate::source::{Fact, Flow, Source, Step};
 
 /// Goes back unless a reference is to an object of the record.
@@ -48,6 +49,15 @@ impl Fact for Known {
     }
 }
 
+/// What compiled code takes for granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Belief {
+    /// The global has the value it had.
+    Constant(u32),
+    /// Of a function, the instruction seldom goes to its target.
+    Seldom(u32, u32),
+}
+
 #[derive(Debug)]
 pub struct Plain;
 
@@ -58,28 +68,55 @@ impl Language for Plain {
     type Func = u32;
     /// A record.
     type Object = u32;
+    type Assumption = Belief;
 }
 
 /// A function to compile and what of the machine its code reads.
 #[derive(Clone, Copy, Debug)]
 pub struct PlainFunction<'m> {
-    module: &'m Module,
+    program: &'m Program,
     index: u32,
-    /// The address of the memory.
-    memory: usize,
     link: Link,
-    heap: &'m Heap,
 }
 
 type Cursor<'h, 'm> = Here<'h, PlainFunction<'m>>;
 
 impl<'m> PlainFunction<'m> {
-    pub(crate) fn new(module: &'m Module, index: u32, memory: usize, link: Link, heap: &'m Heap) -> Self {
-        Self { module, index, memory, link, heap }
+    pub(crate) fn new(program: &'m Program, index: u32, link: Link) -> Self {
+        Self { program, index, link }
     }
 
-    fn function(&self) -> &Function {
-        &self.module.functions[self.index as usize]
+    fn function(&self) -> &'m Function {
+        &self.program.module().functions[self.index as usize]
+    }
+
+    /// Whether compiled code goes back where the instruction goes to its target, unless that is often. Of 64-bit products it always does: nothing cheaper
+    /// tells whether one fits.
+    pub(crate) fn speculates(program: &Program, f: u32, i: &Insn) -> bool {
+        match *i {
+            Insn::Guard(..) => true,
+            Insn::Try(op, d, ..) => op != Overflowing::Mul || program.module().functions[f as usize].registers[usize::from(d)] == Rep::I32,
+            _ => false,
+        }
+    }
+
+    /// Arithmetic that often does not fit: the result, and whether it does not.
+    fn overflowing(h: &mut Cursor<'_, '_>, op: Overflowing, ty: Rep, a: V, b: V) -> (V, V) {
+        if op == Overflowing::Mul {
+            let [wide_a, wide_b] = [a, b].map(|x| h.push(Op::Convert(Convert::Sext, x), Rep::I64));
+            let wide = h.push(Op::Binary(Binary::Mul, wide_a, wide_b), Rep::I64);
+            let x = h.push(Op::Convert(Convert::Bits, wide), ty);
+            let again = h.push(Op::Convert(Convert::Sext, x), Rep::I64);
+            return (x, h.push(Op::Compare(Compare::Ne, wide, again), Rep::Bool));
+        }
+        // The sign is wrong: a sum's is not that of either term; a difference's is not that of the first, and the second has another
+        let add = op == Overflowing::Add;
+        let x = h.push(Op::Binary(if add { Binary::Add } else { Binary::Sub }, a, b), ty);
+        let first = h.push(Op::Binary(Binary::Xor, a, x), ty);
+        let second = h.push(if add { Op::Binary(Binary::Xor, b, x) } else { Op::Binary(Binary::Xor, a, b) }, ty);
+        let both = h.push(Op::Binary(Binary::And, first, second), ty);
+        let zero = h.push(Op::Bits(0), ty);
+        (x, h.push(Op::Compare(Compare::Lt, both, zero), Rep::Bool))
     }
 
     fn ty(&self, r: R) -> Rep {
@@ -90,7 +127,7 @@ impl<'m> PlainFunction<'m> {
     fn address(&self, h: &mut Cursor<'_, '_>, a: R, offset: u32, bytes: u8) -> V {
         let fs = h.state();
         let a = h.push(Op::Convert(Convert::Bits, h.get(a.into())), Rep::I64);
-        let last = i64::from(self.module.memory) - i64::from(offset) - i64::from(bytes);
+        let last = i64::from(self.program.module().memory) - i64::from(offset) - i64::from(bytes);
         let inside = if last < 0 {
             h.push(Op::Bits(0), Rep::Bool)
         } else {
@@ -98,7 +135,7 @@ impl<'m> PlainFunction<'m> {
             h.push(Op::Compare(Compare::LeU, a, last), Rep::Bool)
         };
         h.push(Op::Check(inside, true, fs), Rep::None);
-        let base = h.push(Op::Bits(self.memory as u64 + u64::from(offset)), Rep::I64);
+        let base = h.push(Op::Bits(self.program.memory().as_ptr() as u64 + u64::from(offset)), Rep::I64);
         h.push(Op::Binary(Binary::Add, base, a), Rep::I64)
     }
 
@@ -124,6 +161,49 @@ impl<'m> PlainFunction<'m> {
             }
         }
         h.push(Op::Binary(op, a, b), ty)
+    }
+
+    /// Arithmetic that goes to `t` where it does not fit: back, as long as that is seldom.
+    fn fit(&self, h: &mut Cursor<'_, 'm>, op: Overflowing, [d, a, b]: [R; 3], t: u32) -> Flow<Self> {
+        let (ty, pc, a, b) = (self.ty(d), h.pc(), h.get(a.into()), h.get(b.into()));
+        if !self.program.often(self.index, pc) {
+            h.assume(Belief::Seldom(self.index, pc));
+            let fs = h.state();
+            let x = h.push(Op::Overflowing(op, a, b, fs), ty);
+            h.set(d.into(), x);
+            return Flow::Next;
+        }
+        let (x, over) = Self::overflowing(h, op, ty, a, b);
+        // Where it goes then, the register has what it had
+        let x = if h.is_live(d.into()) { h.push(Op::Select(over, h.get(d.into()), x), ty) } else { x };
+        h.set(d.into(), x);
+        Flow::Branch(over, t, pc + 1)
+    }
+
+    /// The value of a global: a constant as long as it was seldom changed.
+    fn read(&self, h: &mut Cursor<'_, '_>, g: u32, ty: Rep) -> V {
+        if self.program.settled(g) {
+            h.assume(Belief::Constant(g));
+            return h.push(Op::Bits(self.program.global(g)), ty);
+        }
+        let at = h.push(Op::Bits(self.program.global_address(g)), Rep::I64);
+        let word = h.push(Op::Load(WORD, at, 0), Rep::I64);
+        if ty == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), ty) }
+    }
+
+    fn write_global(&self, h: &mut Cursor<'_, '_>, x: R, g: u32) {
+        let fs = h.state();
+        let x = Self::word(h, h.get(x.into()));
+        if self.program.settled(g) {
+            // Another value is for the interpreter to give it
+            h.assume(Belief::Constant(g));
+            let is = h.push(Op::Bits(self.program.global(g)), Rep::I64);
+            let same = h.push(Op::Compare(Compare::Eq, x, is), Rep::Bool);
+            h.push(Op::Check(same, true, fs), Rep::None);
+        } else {
+            let at = h.push(Op::Bits(self.program.global_address(g)), Rep::I64);
+            h.push(Op::Store(WORD, at, 0, x), Rep::None);
+        }
     }
 
     /// Goes back, to do there what ends this.
@@ -180,7 +260,8 @@ impl<'m> Source for PlainFunction<'m> {
 
     fn step(&self, pc: u32) -> Step {
         let i = &self.function().code[pc as usize];
-        let (targets, seldom) = if matches!(i, Insn::Guard(..) | Insn::Try(..)) { (None, i.target()) } else { (i.target(), None) };
+        let seldom = matches!(i, Insn::Guard(..) | Insn::Try(..)) && !self.program.often(self.index, pc);
+        let (targets, seldom) = if seldom { (None, i.target()) } else { (i.target(), None) };
         let caught = self.function().handler(pc).filter(|_| matches!(i, Insn::Call(..) | Insn::Throw(_))).map(|h| h.target);
         Step {
             reads: i.reads().map(usize::from).collect(),
@@ -213,7 +294,7 @@ impl<'m> Source for PlainFunction<'m> {
     }
 
     fn make(&self, h: &mut Cursor<'_, 'm>, &record: &u32, fields: &[V]) -> Result<V, String> {
-        let words = [Heap::MAKE as *const () as u64, self.heap.address() as u64, record.into(), fields.len() as u64].map(|x| h.push(Op::Bits(x), Rep::I64));
+        let words = [Heap::MAKE as *const () as u64, self.program.heap().address() as u64, record.into(), fields.len() as u64].map(|x| h.push(Op::Bits(x), Rep::I64));
         let o = h.push(Op::Call(words[0], words[1..].to_vec()), Rep::Word);
         for (i, &v) in fields.iter().enumerate() {
             // They start as 0
@@ -231,6 +312,7 @@ impl<'m> Source for PlainFunction<'m> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines, reason = "an arm for each instruction")]
     fn translate(&self, h: &mut Cursor<'_, 'm>) -> Result<Flow<Self>, String> {
         let insn = &self.function().code[h.pc() as usize];
         let (d, v) = match *insn {
@@ -247,10 +329,7 @@ impl<'m> Source for PlainFunction<'m> {
                 let divides = ty.is_integer() && matches!(op, Binary::Div | Binary::DivU | Binary::Rem | Binary::RemU);
                 (d, if divides { Self::divide(h, op, ty, a, b) } else { h.push(Op::Binary(op, a, b), ty) })
             }
-            Insn::Try(op, d, a, b, _) => {
-                let fs = h.state();
-                (d, h.push(Op::Overflowing(op, h.get(a.into()), h.get(b.into()), fs), self.ty(d)))
-            }
+            Insn::Try(op, d, a, b, t) => return Ok(self.fit(h, op, [d, a, b], t)),
             Insn::Unary(op, d, a) => (d, h.push(Op::Unary(op, h.get(a.into())), self.ty(d))),
             // What is not made is no other object
             Insn::Compare(op, d, a, b) if [a, b].into_iter().any(|r| h.object(h.get(r.into())).is_some()) => {
@@ -258,7 +337,7 @@ impl<'m> Source for PlainFunction<'m> {
                 (d, h.push(Op::Bits((same == (op == Compare::Eq)).into()), Rep::Bool))
             }
             Insn::New(d, k) => {
-                let fields = self.module.records[k as usize].fields.iter().map(|&ty| h.push(Op::Bits(0), ty)).collect();
+                let fields = self.program.module().records[k as usize].fields.iter().map(|&ty| h.push(Op::Bits(0), ty)).collect();
                 (d, h.create(k, fields))
             }
             Insn::Get(d, o, k, i) => {
@@ -313,7 +392,14 @@ impl<'m> Source for PlainFunction<'m> {
                 let (c, next) = (h.get(c.into()), h.pc() + 1);
                 return Ok(if want { Flow::Branch(c, t, next) } else { Flow::Branch(c, next, t) });
             }
+            Insn::Read(d, g) => (d, self.read(h, g, self.ty(d))),
+            Insn::Write(x, g) => {
+                self.write_global(h, x, g);
+                return Ok(Flow::Next);
+            }
+            Insn::Guard(c, t) if self.program.often(self.index, h.pc()) => return Ok(Flow::Branch(h.get(c.into()), h.pc() + 1, t)),
             Insn::Guard(c, _) => {
+                h.assume(Belief::Seldom(self.index, h.pc()));
                 let fs = h.state();
                 h.push(Op::Check(h.get(c.into()), true, fs), Rep::None);
                 return Ok(Flow::Next);
@@ -326,7 +412,7 @@ impl<'m> Source for PlainFunction<'m> {
                     return Ok(Flow::Inline { callee, args, ret: d.into() });
                 }
                 let args = args.into_iter().map(|a| h.real(a)).collect::<Result<Vec<_>, _>>()?;
-                (d, self.link.call(h, f, &args, self.ty(d))?)
+                (d, self.link.call(h, f, &args, d.into(), self.ty(d))?)
             }
             Insn::Return(a) => return Ok(Flow::Return(h.get(a.into()))),
             Insn::Trap | Insn::Throw(_) => return Ok(Self::trap(h)),

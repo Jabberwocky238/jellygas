@@ -11,7 +11,7 @@ const LAYERS: [(&str, &[&str], &[&str]); 8] = [
     ("opt", &["opt", "expand"], &["graph"]),
     ("backend", &["unit", "lower", "native", "code"], &["graph"]),
     ("stack", &["stack"], &["frame"]),
-    ("engine", &["engine"], &["frame", "graph", "build", "opt", "backend", "stack"]),
+    ("engine", &["engine", "inbox"], &["frame", "graph", "build", "opt", "backend", "stack"]),
     ("bytecode", &["bytecode", "check", "binary", "text", "eval", "heap", "plain", "program", "steps"], &["frame", "graph", "build", "opt", "backend", "stack", "engine"]),
 ];
 

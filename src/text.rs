@@ -5,6 +5,8 @@
 //!
 //! record point(i64, ref)           ; what an object of it has
 //!
+//! global limit: i64                ; a variable of all functions
+//!
 //! fn sum(r0: i32) -> i32 {         ; a name that is no word is quoted: "a b"
 //!   reg r1, r2: i32                ; the other registers, in order
 //!   reg r3: bool
@@ -26,8 +28,7 @@
 use core::fmt::Write;
 use std::collections::BTreeMap;
 
-use crate::bytecode::{Function, Handler, Insn, Module, R, Record};
-use crate::bytecode::{Kind, Operand, Shape};
+use crate::bytecode::{Function, Global, Handler, Insn, Kind, Module, Operand, R, Record, Shape};
 use crate::check::Unsound;
 use crate::op::Rep;
 
@@ -64,8 +65,11 @@ impl core::fmt::Display for Module {
             let fields: Vec<_> = k.fields.iter().map(|t| t.name()).collect();
             writeln!(f, "record {}({})", quoted(&k.name), fields.join(", "))?;
         }
+        for g in &self.globals {
+            writeln!(f, "global {}: {}", quoted(&g.name), g.ty.name())?;
+        }
         for (i, function) in self.functions.iter().enumerate() {
-            if i != 0 || self.memory != 0 || !self.records.is_empty() {
+            if i != 0 || self.memory != 0 || !self.records.is_empty() || !self.globals.is_empty() {
                 writeln!(f)?;
             }
             self.function_text(function, f)?;
@@ -115,6 +119,7 @@ impl Module {
                     (Shape::Target, Operand::Number(t)) => format!("L{t}"),
                     (Shape::Function, Operand::Number(g)) => quoted(&self.functions[g as usize].name),
                     (Shape::Record, Operand::Number(k)) => quoted(&self.records[k as usize].name),
+                    (Shape::Global, Operand::Number(g)) => quoted(&self.globals[g as usize].name),
                     (_, Operand::Number(n)) => n.to_string(),
                 };
                 write!(line, "{sep}{text}")?;
@@ -362,7 +367,8 @@ impl Head {
         Ok(Handler { from, to, target, register })
     }
 
-    fn insn(&self, line: &mut Line, functions: &BTreeMap<String, u32>, records: &[Record]) -> Read<Insn> {
+    fn insn(&self, line: &mut Line, functions: &BTreeMap<String, u32>, module: &Module) -> Read<Insn> {
+        let place = |i: Option<usize>, what: &str, name: &str| i.map(|i| Operand::Number(crate::op::index(i))).ok_or_else(|| format!("there is no {what} `{name}`"));
         let name = line.word("an instruction")?;
         let kind = Kind::from_name(&name).ok_or_else(|| format!("there is no instruction `{name}`"))?;
         let mut ty = Rep::None;
@@ -396,8 +402,11 @@ impl Head {
                 }
                 Shape::Record => {
                     let name = line.name()?;
-                    let i = records.iter().position(|k| k.name == name).ok_or_else(|| format!("there is no record `{name}`"))?;
-                    Operand::Number(u32::try_from(i).map_err(|e| e.to_string())?)
+                    place(module.records.iter().position(|k| k.name == name), "record", &name)?
+                }
+                Shape::Global => {
+                    let name = line.name()?;
+                    place(module.globals.iter().position(|g| g.name == name), "global", &name)?
                 }
                 Shape::Offset | Shape::Field | Shape::Arguments => {
                     let w = line.word("an offset")?;
@@ -428,7 +437,7 @@ impl Module {
             let mut code = Vec::new();
             let mut from = Vec::new();
             for (line, mut tokens) in core::mem::take(&mut head.code) {
-                code.push(head.insn(&mut tokens, &names, &module.records).map_err(|why| BadText { line, why })?);
+                code.push(head.insn(&mut tokens, &names, &module).map_err(|why| BadText { line, why })?);
                 from.push(line);
             }
             let mut handlers = Vec::new();
@@ -474,11 +483,24 @@ impl Module {
                 }
                 module.records.push(Record { name, fields });
             }
+            ([Token::Word(w), ..], None) if w == "global" => {
+                line.tokens.next();
+                let name = line.name()?;
+                line.want(":")?;
+                let ty = line.ty()?;
+                if ty == Rep::Word {
+                    return Err("a global is a number or a bool".into());
+                }
+                if module.globals.iter().any(|g| g.name == name) {
+                    return Err("there are two globals of that name".into());
+                }
+                module.globals.push(Global { name, ty });
+            }
             ([Token::Word(w), ..], None) if w == "fn" => {
                 line.tokens.next();
                 *open = Some((number, Head::new(&mut line)?));
             }
-            (_, None) => return Err("neither a function, a record nor a memory".into()),
+            (_, None) => return Err("neither a function, a global, a record nor a memory".into()),
             ([Token::Mark("}")], Some(_)) => {
                 heads.extend(open.take());
                 return Ok(());

@@ -13,6 +13,8 @@ pub trait Language {
     type Func: Clone + Debug + PartialEq + Send + Sync;
     /// What an object is besides its fields.
     type Object: Clone + Debug + PartialEq + Send + Sync;
+    /// Something machine code may take for granted as long as it holds ([`Graph::assume`]).
+    type Assumption: Clone + Debug + Ord + Send + Sync;
 }
 
 #[derive(Clone, Debug)]
@@ -67,13 +69,13 @@ pub struct FrameState<L: Language> {
     pub objects: Vec<Object<L::Object>>,
     /// Stores compiled code has put off, in their order: address, offset and value.
     pub writes: Vec<(V, i32, Slot)>,
-    /// The instructions of the interpreter that ran and are not charged yet.
-    pub owed: u32,
+    /// The register of the innermost frame that the result of the call it is after goes to: compiled code has it from nobody but the runtime.
+    pub awaits: Option<u32>,
 }
 
 impl<L: Language> Default for FrameState<L> {
     fn default() -> Self {
-        Self { frames: Vec::new(), objects: Vec::new(), writes: Vec::new(), owed: 0 }
+        Self { frames: Vec::new(), objects: Vec::new(), writes: Vec::new(), awaits: None }
     }
 }
 
@@ -123,12 +125,13 @@ pub struct Graph<L: Language> {
     pub(crate) states: Vec<FrameState<L>>,
     pub(crate) loops: Vec<Loop>,
     pub(crate) hoisted: Vec<(V, Fs)>,
+    assumed: Vec<L::Assumption>,
 }
 
 impl<L: Language> Default for Graph<L> {
     /// Only the entry block, 0.
     fn default() -> Self {
-        Self { insts: Vec::new(), blocks: vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new() }
+        Self { insts: Vec::new(), blocks: vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new(), assumed: Vec::new() }
     }
 }
 
@@ -207,6 +210,17 @@ impl<L: Language> Graph<L> {
     /// The guards that were moved out of loops, with the state each had there: one that fails says something about that place.
     pub fn hoisted(&self) -> &[(V, Fs)] {
         &self.hoisted
+    }
+
+    /// The code is right only as long as this holds.
+    pub fn assume(&mut self, a: L::Assumption) {
+        if !self.assumed.contains(&a) {
+            self.assumed.push(a);
+        }
+    }
+
+    pub fn assumed(&self) -> &[L::Assumption] {
+        &self.assumed
     }
 
     pub(crate) fn successors(&self, b: B) -> impl Iterator<Item = B> + use<L> {

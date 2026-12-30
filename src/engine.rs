@@ -3,22 +3,24 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::mem::offset_of;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use functable::{Executor, SingleThreadExecutor};
+use functable::{Executor, Scope, SingleThreadExecutor};
 
 use crate::build::Here;
 use crate::code::Code;
 use crate::expand::Cursor;
 use crate::graph::{Graph, Language, Slot};
+use crate::inbox::Inbox;
 use crate::lower::{Context, Host};
-use crate::native::Backend;
+use crate::native::{Backend, Compiled};
 use crate::op::{Access, Compare, Convert, Op, Rep, V};
 use crate::source::Source;
 use crate::stack::{Kind, Layout, Stack};
 
 /// Why an interpreter gives the control back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event<T> {
+pub enum Event<T, A> {
     /// Calls this function with what is in [`Running::args`]; the result goes to the register. The frame is at the call.
     Call(u32, usize),
     /// Returns what is in the register.
@@ -27,7 +29,11 @@ pub enum Event<T> {
     Trap(T),
     /// [`Running::back`] said so; the frame is where the jump goes.
     Back,
+    /// What machine code may have taken for granted holds no more. The frame is after what did it.
+    Broken(A),
 }
+
+type Assumption<I> = <<I as Interpreter>::Language as Language>::Assumption;
 
 /// Where what was thrown is caught.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +90,13 @@ pub trait Interpreter: Sized {
     fn expand(&self, node: &<Self::Language as Language>::Node, cursor: &mut Cursor<'_, Self::Language>) -> Option<V>;
 
     /// Runs a frame until something is for the engine to do.
-    fn run(&self, frame: &mut Running<'_>) -> Event<Self::Trap>;
+    fn run(&self, frame: &mut Running<'_>) -> Event<Self::Trap, Assumption<Self>>;
+
+    /// Machine code has gone back at the instruction `pc` of `f` as often as [`Policy::patience`] says. What it had taken for granted there, when a graph
+    /// built from now on does without: code that did is thrown away.
+    fn left(&self, _f: u32, _pc: u32) -> Option<Assumption<Self>> {
+        None
+    }
 
     /// Whether, and where, the function catches what comes from its instruction `pc`.
     fn catch(&self, f: u32, pc: u32, trap: &Self::Trap) -> Option<Caught>;
@@ -113,6 +125,23 @@ pub trait Interpreter: Sized {
 pub trait Policy {
     /// How often a function is entered or jumps back in the interpreter before it is; `None` for never by itself.
     fn heat(&self) -> Option<u32>;
+
+    /// How often machine code goes back at one place before that was no exception ([`Interpreter::left`]).
+    fn patience(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// Where machine code is made while the interpreter goes on: a [`Scope`] of an executor with threads.
+pub trait Background<'s> {
+    /// Has the task run, now or later, on any thread.
+    fn run(&'s self, task: Box<dyn FnOnce() + Send + 's>);
+}
+
+impl<'s> Background<'s> for Scope<'s, '_> {
+    fn run(&'s self, task: Box<dyn FnOnce() + Send + 's>) {
+        self.execute(task, None);
+    }
 }
 
 /// Only what [`Engine::compile`] is asked for.
@@ -125,7 +154,7 @@ impl Policy for Never {
     }
 }
 
-/// After so many.
+/// After so many, and again when it goes back too often.
 #[derive(Clone, Copy, Debug)]
 pub struct After(pub u32);
 
@@ -133,14 +162,18 @@ impl Policy for After {
     fn heat(&self) -> Option<u32> {
         Some(self.0)
     }
+
+    fn patience(&self) -> Option<u32> {
+        Some(16)
+    }
 }
 
 /// What machine code finds at its first parameter.
 #[repr(C)]
 struct Shared {
     cx: Context,
-    /// Not 0 when what was called has not returned but trapped.
-    trapped: u64,
+    /// Not 0 when machine code is not to go on after a call: what it called has trapped, or it is outdated.
+    leave: u64,
     /// The functions that run.
     depth: u64,
     engine: *const (),
@@ -172,10 +205,11 @@ impl Link {
         Ok(if rep == Rep::I64 { word } else { h.push(Op::Convert(Convert::Bits, word), rep) })
     }
 
-    /// Calls the function `f`; its result, of type `rep`. The arguments are real. When it traps the code goes back, so no register is set before this.
-    pub fn call<S: Source>(self, h: &mut Here<'_, S>, f: u32, args: &[V], rep: Rep) -> Result<V, String> {
+    /// Calls the function `f`; its result, of type `rep`, for the register `ret`, which is not set yet. The arguments are real. The code goes back after it
+    /// when it traps, or when something this code relies on holds no more.
+    pub fn call<S: Source>(self, h: &mut Here<'_, S>, f: u32, args: &[V], ret: usize, rep: Rep) -> Result<V, String> {
         h.flush()?;
-        let thrown = h.state_thrown();
+        let after = h.state_called(ret);
         let cx = h.push(Op::Param(0), Rep::I64);
         for (i, &a) in args.iter().enumerate() {
             let word = if h.graph().inst(a).rep == Rep::I64 { a } else { h.push(Op::Convert(Convert::Bits, a), Rep::I64) };
@@ -183,10 +217,10 @@ impl Link {
         }
         let [code, f, level] = [self.call as u64, f.into(), h.level().into()].map(|x| h.push(Op::Bits(x), Rep::I64));
         let x = h.push(Op::Call(code, vec![cx, f, level]), rep);
-        let trapped = h.push(Op::Load(WORD, cx, Self::field(offset_of!(Shared, trapped))), Rep::I64);
+        let leave = h.push(Op::Load(WORD, cx, Self::field(offset_of!(Shared, leave))), Rep::I64);
         let none = h.push(Op::Bits(0), Rep::I64);
-        let fine = h.push(Op::Compare(Compare::Eq, trapped, none), Rep::Bool);
-        h.push(Op::Check(fine, true, thrown), Rep::None);
+        let fine = h.push(Op::Compare(Compare::Eq, leave, none), Rep::Bool);
+        h.push(Op::Check(fine, true, after), Rep::None);
         Ok(x)
     }
 
@@ -224,7 +258,39 @@ impl<L: Layout> Layout for Activation<L> {
     }
 }
 
-type Entry = extern "C" fn(*mut Shared) -> u64;
+/// The number of its first exit: names machine code, and is never used again.
+type Number = u64;
+
+/// Machine code to enter.
+#[derive(Clone, Copy)]
+struct Entry {
+    run: extern "C" fn(*mut Shared) -> u64,
+    number: Number,
+}
+
+/// Machine code on its way: of the function `f`, entered at `pc`.
+struct Job<L: Language> {
+    f: u32,
+    pc: u32,
+    graph: Graph<L>,
+    host: Host,
+    code: Result<Compiled, String>,
+}
+
+impl<L: Language> Job<L> {
+    fn work(&mut self, backend: &Backend) {
+        self.code = backend.compile(&self.graph, &format!("f{}@{}", self.f, self.pc), 1, &self.host);
+    }
+}
+
+/// Machine code that may run.
+struct Made<L: Language> {
+    f: u32,
+    /// It knows the frames to go back to.
+    graph: Graph<L>,
+    /// By exit: how often it has left there.
+    left: BTreeMap<u64, u32>,
+}
 
 /// What the engine has of a function.
 #[derive(Default)]
@@ -234,17 +300,30 @@ struct Unit {
     entry: Option<Entry>,
     /// By instruction: machine code to go over to where a loop comes round.
     loops: BTreeMap<u32, Entry>,
+    /// Where it is being compiled to be entered.
+    waits: BTreeSet<u32>,
     /// Where it could not be compiled to be entered.
     refused: BTreeSet<u32>,
 }
 
+impl Unit {
+    fn entry(&self, pc: u32) -> Option<Entry> {
+        if pc == 0 { self.entry } else { self.loops.get(&pc).copied() }
+    }
+}
+
+/// So much fuel goes by before a loop asks again whether its machine code is there.
+const ASK: i64 = 1000;
+
 /// Runs the functions of `I`.
 ///
-/// A run ends the same way, with the same fuel left, whatever of it is compiled.
+/// A run ends the same way, with the same fuel left, whatever of it is compiled, and when.
 pub struct Engine<'b, I: Interpreter, P> {
     interpreter: I,
     backend: &'b Backend,
     policy: P,
+    background: Option<&'b dyn Background<'b>>,
+    done: Arc<Inbox<Job<I::Language>>>,
     /// Machine code reads and writes it as well, so it stays where it is.
     shared: Box<UnsafeCell<Shared>>,
     stack: RefCell<Stack<Activation<I::Layout>>>,
@@ -252,31 +331,56 @@ pub struct Engine<'b, I: Interpreter, P> {
     args: Cell<Vec<u64>>,
     units: RefCell<Vec<Unit>>,
     code: RefCell<Code>,
-    /// By the number of its first exit: the graphs machine code comes from, which know the frames.
-    graphs: RefCell<BTreeMap<u64, Graph<I::Language>>>,
-    /// Why the call that `Shared::trapped` tells of has.
+    /// The number for the next machine code.
+    next: Cell<Number>,
+    made: RefCell<BTreeMap<Number, Made<I::Language>>>,
+    /// The machine code, also what is on its way, that is right only as long as something holds.
+    relying: RefCell<BTreeMap<Assumption<I>, Vec<Number>>>,
+    /// On its way, and for nothing: something it relies on holds no more.
+    outdated: RefCell<BTreeSet<Number>>,
+    /// The machine code that has not returned yet, the innermost last, and whether it is outdated.
+    running: RefCell<Vec<(Number, bool)>>,
+    /// Why `Shared::leave` is not 0: the trap, or else what the call has given.
     trap: Cell<Option<I::Trap>>,
+    result: Cell<u64>,
     exits: Cell<u64>,
 }
 
 /// A trap on its way up, from the instruction of the running frame it is.
 type Raised<T> = (T, u32);
 
-impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
+impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P>
+where
+    I::Language: 'b,
+{
     pub fn new(interpreter: I, backend: &'b Backend, policy: P) -> Result<Self, String> {
         Ok(Self {
             units: RefCell::new((0..interpreter.functions()).map(|_| Unit::default()).collect()),
             interpreter,
             backend,
             policy,
-            shared: Box::new(UnsafeCell::new(Shared { cx: Context::new(0), trapped: 0, depth: 0, engine: core::ptr::null() })),
+            background: None,
+            done: Arc::new(Inbox::new()),
+            shared: Box::new(UnsafeCell::new(Shared { cx: Context::new(0), leave: 0, depth: 0, engine: core::ptr::null() })),
             stack: RefCell::new(Stack::new(usize::MAX, usize::MAX)),
             args: Cell::default(),
             code: RefCell::new(Code::new()?),
-            graphs: RefCell::default(),
+            next: Cell::new(0),
+            made: RefCell::default(),
+            relying: RefCell::default(),
+            outdated: RefCell::default(),
+            running: RefCell::default(),
             trap: Cell::new(None),
+            result: Cell::new(0),
             exits: Cell::new(0),
         })
+    }
+
+    /// Has what is hot compiled there from now on; it is interpreted until the machine code is made.
+    #[must_use]
+    pub fn behind(mut self, background: &'b dyn Background<'b>) -> Self {
+        self.background = Some(background);
+        self
     }
 
     pub fn interpreter(&self) -> &I {
@@ -301,48 +405,119 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
     /// Has functions run as machine code: each from its start where its `pc` is 0, else from where a jump back goes to that instruction. An error says what
     /// there is no code for; it is interpreted then. Several are compiled at the same time.
     pub fn compile(&self, exec: &impl Executor, what: &[(u32, u32)]) -> Vec<Result<(), String>> {
-        let mut first = self.code.borrow().next_exit();
-        let mut jobs: Vec<_> = what
-            .iter()
-            .map(|&(f, pc)| {
-                let g = self.graph(f, pc)?;
-                let host = Host { resume: resume::<I, P> as *const () as usize, poll: poll as *const () as usize, first };
-                // An instruction leaves at one place
-                first += g.insts.len() as u64;
-                Ok::<_, String>((g, host, Err(String::new())))
-            })
-            .collect();
+        let mut jobs: Vec<_> = what.iter().map(|&(f, pc)| self.job(f, pc)).collect();
         let backend = self.backend;
         exec.scope(|s| {
-            for (job, (f, pc)) in jobs.iter_mut().zip(what) {
-                if let Ok((g, host, code)) = job {
-                    s.execute(move || *code = backend.compile(g, &format!("f{f}@{pc}"), 1, host), None);
-                }
+            for job in jobs.iter_mut().flatten() {
+                s.execute(move || job.work(backend), None);
             }
         });
-        let done = |(job, &(f, pc)): (Result<_, String>, &(u32, u32))| {
-            let entry = job.and_then(|(g, host, code): (_, Host, Result<_, String>)| {
-                let entry = self.code.borrow_mut().install(code?)?;
-                self.graphs.borrow_mut().insert(host.first, g);
-                // SAFETY: that is how it was compiled
-                Ok(unsafe { core::mem::transmute::<*const u8, Entry>(entry) })
-            });
-            let unit = &mut self.units.borrow_mut()[f as usize];
-            match entry {
-                Ok(entry) if pc == 0 => unit.entry = Some(entry),
-                Ok(entry) => _ = unit.loops.insert(pc, entry),
-                Err(e) => {
-                    unit.refused.insert(pc);
-                    return Err(e);
-                }
+        jobs.into_iter().map(|job| self.install(job?)).collect()
+    }
+
+    /// The machine code of `f`, entered at `pc`, that is to be made.
+    fn job(&self, f: u32, pc: u32) -> Result<Job<I::Language>, String> {
+        let graph = self.graph(f, pc).inspect_err(|_| self.refuse(f, pc))?;
+        let number = self.next.get();
+        // An instruction leaves at one place
+        self.next.set(number + graph.insts.len() as u64);
+        self.relies(&graph, number, true);
+        let host = Host { resume: resume::<'b, I, P> as *const () as usize, poll: poll as *const () as usize, first: number };
+        Ok(Job { f, pc, graph, host, code: Err("it was not compiled".into()) })
+    }
+
+    /// Has it run from now on, unless it is wrong by now.
+    fn install(&self, job: Job<I::Language>) -> Result<(), String> {
+        let Job { f, pc, graph, host: Host { first: number, .. }, code } = job;
+        let old = self.units.borrow()[f as usize].entry(pc);
+        if let Some(old) = old {
+            self.outdate(old.number);
+        }
+        let entry = code.and_then(|code| self.code.borrow_mut().install(code)).inspect_err(|_| {
+            self.relies(&graph, number, false);
+            self.refuse(f, pc);
+        })?;
+        self.made.borrow_mut().insert(number, Made { f, graph, left: BTreeMap::new() });
+        // SAFETY: that is how it was compiled
+        let entry = Entry { run: unsafe { core::mem::transmute::<*const u8, extern "C" fn(*mut Shared) -> u64>(entry) }, number };
+        let unit = &mut self.units.borrow_mut()[f as usize];
+        if pc == 0 {
+            unit.entry = Some(entry);
+        } else {
+            unit.loops.insert(pc, entry);
+        }
+        Ok(())
+    }
+
+    fn refuse(&self, f: u32, pc: u32) {
+        self.units.borrow_mut()[f as usize].refused.insert(pc);
+    }
+
+    /// Whether the code of this number is there to rely on what its graph does.
+    fn relies(&self, g: &Graph<I::Language>, number: Number, yes: bool) {
+        let mut relying = self.relying.borrow_mut();
+        for a in g.assumed() {
+            let numbers = relying.entry(a.clone()).or_default();
+            numbers.retain(|&n| n != number);
+            numbers.extend(yes.then_some(number));
+            if numbers.is_empty() {
+                relying.remove(a);
             }
-            Ok(())
-        };
-        jobs.into_iter().zip(what).map(done).collect()
+        }
+    }
+
+    /// Takes over what was made in the background.
+    fn take_over(&self) {
+        for job in self.done.empty() {
+            self.units.borrow_mut()[job.f as usize].waits.remove(&job.pc);
+            // One there is no code for is interpreted; one that is outdated is asked for again
+            if self.outdated.borrow_mut().remove(&job.host.first) {
+                self.relies(&job.graph, job.host.first, false);
+            } else {
+                let _ = self.install(job);
+            }
+        }
+    }
+
+    /// Throws away the machine code that relies on `a`, which holds no more. Code that waits for a call goes back when that returns.
+    pub fn invalidate(&self, a: &Assumption<I>) {
+        let numbers = self.relying.borrow_mut().remove(a).unwrap_or_default();
+        for number in numbers {
+            if self.made.borrow().contains_key(&number) {
+                self.outdate(number);
+            } else {
+                self.outdated.borrow_mut().insert(number);
+            }
+        }
+    }
+
+    /// Nothing enters the code any more.
+    fn outdate(&self, number: Number) {
+        let is = |e: &Entry| e.number == number;
+        if let Some(made) = self.made.borrow().get(&number) {
+            let unit = &mut self.units.borrow_mut()[made.f as usize];
+            unit.entry = unit.entry.filter(|e| !is(e));
+            unit.loops.retain(|_, e| !is(e));
+        }
+        let mut runs = false;
+        for x in self.running.borrow_mut().iter_mut().filter(|x| x.0 == number) {
+            x.1 = true;
+            runs = true;
+        }
+        if !runs {
+            self.free(number);
+        }
+    }
+
+    /// Nothing runs the code any more.
+    fn free(&self, number: Number) {
+        self.code.borrow_mut().remove(number);
+        let made = self.made.borrow_mut().remove(&number).expect("it is there");
+        self.relies(&made.graph, number, false);
     }
 
     fn graph(&self, f: u32, pc: u32) -> Result<Graph<I::Language>, String> {
-        let source = self.interpreter.source(f, Link { call: call::<I, P> as *const () as usize });
+        let source = self.interpreter.source(f, Link { call: call::<'b, I, P> as *const () as usize });
         if pc as usize >= source.instructions() {
             return Err(format!("there is no instruction {pc}"));
         }
@@ -358,7 +533,7 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
     pub fn run(&mut self, f: u32, args: &[u64], fuel: i64) -> Result<u64, I::Trap> {
         assert!(self.interpreter.accepts(f, args), "function {f} does not take {args:x?}");
         let this = core::ptr::from_ref(self).cast();
-        self.shared(|s| (s.cx.budget, s.trapped, s.depth, s.engine) = (fuel, 0, 0, this));
+        self.shared(|s| (s.cx.budget, s.leave, s.depth, s.engine) = (fuel, 0, 0, this));
         self.invoke(f, args)
     }
 
@@ -395,16 +570,32 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
 
     /// The machine code of a function that is entered or, with a `pc` that is not 0, comes back to an instruction; it is compiled when it is time.
     fn hot(&self, f: u32, pc: u32) -> Option<Entry> {
-        let known = |u: &Unit| if pc == 0 { u.entry } else { u.loops.get(&pc).copied() };
-        let time = {
+        if self.background.is_some() {
+            self.take_over();
+        }
+        {
             let unit = &mut self.units.borrow_mut()[f as usize];
-            if let Some(entry) = known(unit) {
+            if let Some(entry) = unit.entry(pc) {
                 return Some(entry);
             }
             unit.heat = unit.heat.saturating_add(u32::from(pc == 0));
-            !unit.refused.contains(&pc) && self.policy.heat().is_some_and(|n| unit.heat >= n)
-        };
-        if time && self.compile(&SingleThreadExecutor, &[(f, pc)])[0].is_ok() { known(&self.units.borrow()[f as usize]) } else { None }
+            if self.policy.heat().is_none_or(|n| unit.heat < n) || unit.refused.contains(&pc) || unit.waits.contains(&pc) {
+                return None;
+            }
+        }
+        if let Some(background) = self.background {
+            let mut job = self.job(f, pc).ok()?;
+            self.units.borrow_mut()[f as usize].waits.insert(pc);
+            let (backend, done) = (self.backend, Arc::clone(&self.done));
+            background.run(Box::new(move || {
+                job.work(backend);
+                done.put(job);
+            }));
+            self.take_over();
+        } else {
+            self.compile(&SingleThreadExecutor, &[(f, pc)]);
+        }
+        self.units.borrow()[f as usize].entry(pc)
     }
 
     /// Calls a function from outside or from machine code.
@@ -426,13 +617,18 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
     fn native(&self, entry: Entry, values: &[u64]) -> Result<u64, I::Trap> {
         // Compiled code that reads one past them is refused
         self.shared(|s| s.cx.values.iter_mut().zip(values).for_each(|(to, x)| *to = *x));
-        let x = entry(self.shared.get());
+        self.running.borrow_mut().push((entry.number, false));
+        let x = (entry.run)(self.shared.get());
+        let (number, outdated) = self.running.borrow_mut().pop().expect("what ran");
+        if outdated && self.running.borrow().iter().all(|x| x.0 != number) {
+            self.free(number);
+        }
         self.trapped().map_or(Ok(x), Err)
     }
 
     /// The trap of the call that machine code or `native` waited for.
     fn trapped(&self) -> Option<I::Trap> {
-        self.shared(|s| s.trapped = 0);
+        self.shared(|s| s.leave = 0);
         self.trap.take()
     }
 
@@ -469,6 +665,7 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
                     raised = self.call(g, &args, ret, pc).err();
                 }
                 Event::Trap(t) => raised = Some((t, pc)),
+                Event::Broken(a) => self.invalidate(&a),
                 Event::Back => {
                     drop(stack);
                     if left <= 0 {
@@ -494,7 +691,8 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
         }
         // One that was refused somewhere is not asked for again and again
         let heat = self.policy.heat().filter(|_| unit.refused.is_empty());
-        heat.map_or(0, |n| fuel - i64::from(n.saturating_sub(unit.heat))).max(0)
+        let ask = if unit.waits.is_empty() { 0 } else { ASK };
+        heat.map_or(0, |n| fuel - ask.max(n.saturating_sub(unit.heat).into())).max(0)
     }
 
     fn heat(&self, f: u32, by: i64) {
@@ -570,7 +768,7 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
     fn answer(&self, x: Result<u64, I::Trap>) -> u64 {
         x.unwrap_or_else(|t| {
             self.trap.set(Some(t));
-            self.shared(|s| s.trapped = 1);
+            self.shared(|s| s.leave = 1);
             0
         })
     }
@@ -581,10 +779,11 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
         let trap = self.trapped();
         let mut stack = self.stack.borrow_mut();
         let level = stack.depth();
-        self.shared(|s| {
-            let (code, graphs) = (self.code.borrow(), self.graphs.borrow());
+        let often = self.shared(|s| {
+            let (code, mut made) = (self.code.borrow(), self.made.borrow_mut());
             let left = code.left(&s.cx).expect("an exit of the engine's code");
-            let g = graphs.range(..=s.cx.exit).next_back().expect("the graph of the code").1;
+            let number = self.running.borrow().last().expect("the code that left").0;
+            let Made { graph: g, left: counts, .. } = made.get_mut(&number).expect("it is there as long as it runs");
             let state = g.state(left.exit.state);
             // The outermost was counted when the machine code was entered
             s.depth += state.frames.len() as u64 - 1;
@@ -614,7 +813,20 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
                 .expect("a stack without bounds");
                 stack.set_pc(frame.pc);
             }
+            if let Some(ret) = state.awaits {
+                if trap.is_none() {
+                    stack.registers()[ret as usize] = self.result.get();
+                }
+                return None;
+            }
+            let count = counts.entry(s.cx.exit).or_default();
+            *count += 1;
+            let place = g.state(left.exit.was.unwrap_or(left.exit.state)).frames.last()?;
+            (s.cx.budget > 0 && self.policy.patience() == Some(*count)).then_some((place.func, place.pc))
         });
+        if let Some(a) = often.and_then(|(f, pc)| self.interpreter.left(f, pc)) {
+            self.invalidate(&a);
+        }
         let pc = stack.frame().expect("a state has a frame").pc;
         drop(stack);
         let raised = match trap {
@@ -631,12 +843,18 @@ impl<'b, I: Interpreter, P: Policy> Engine<'b, I, P> {
 
 /// # Safety
 /// `shared` is an engine's of this type, in a run.
-unsafe fn engine<'e, 'b: 'e, I: Interpreter + 'e, P: 'e>(shared: *mut Shared) -> &'e Engine<'b, I, P> {
+unsafe fn engine<'e, 'b: 'e, I: Interpreter + 'e, P: 'e>(shared: *mut Shared) -> &'e Engine<'b, I, P>
+where
+    I::Language: 'b,
+{
     unsafe { &*(*shared).engine.cast() }
 }
 
-extern "C" fn resume<I: Interpreter, P: Policy>(shared: *mut Shared) -> u64 {
-    let e = unsafe { engine::<I, P>(shared) };
+extern "C" fn resume<'b, I: Interpreter, P: Policy>(shared: *mut Shared) -> u64
+where
+    I::Language: 'b,
+{
+    let e: &Engine<'b, I, P> = unsafe { engine(shared) };
     e.answer(e.resume())
 }
 
@@ -645,8 +863,11 @@ extern "C" fn poll(_: *mut Shared) -> u64 {
     1
 }
 
-extern "C" fn call<I: Interpreter, P: Policy>(shared: *mut Shared, f: u32, level: u64) -> u64 {
-    let e = unsafe { engine::<I, P>(shared) };
+extern "C" fn call<'b, I: Interpreter, P: Policy>(shared: *mut Shared, f: u32, level: u64) -> u64
+where
+    I::Language: 'b,
+{
+    let e: &Engine<'b, I, P> = unsafe { engine(shared) };
     let n = e.interpreter.arguments(f);
     let args: Vec<u64> = e.shared(|s| {
         s.depth += level;
@@ -654,5 +875,9 @@ extern "C" fn call<I: Interpreter, P: Policy>(shared: *mut Shared, f: u32, level
     });
     let x = e.invoke(f, &args);
     e.shared(|s| s.depth -= level);
+    if let (Ok(x), Some((_, true))) = (&x, e.running.borrow().last()) {
+        e.result.set(*x);
+        e.shared(|s| s.leave = 1);
+    }
     e.answer(x)
 }

@@ -40,6 +40,17 @@ impl Module {
             return Err(Unsound { function: k.name.clone(), pc: None, why: why.into() });
         }
         names.clear();
+        for g in &self.globals {
+            let why = if !names.insert(&g.name) {
+                "there are two globals of that name"
+            } else if matches!(g.ty, Rep::None | Rep::Word) {
+                "a global is a number or a bool"
+            } else {
+                continue;
+            };
+            return Err(Unsound { function: g.name.clone(), pc: None, why: why.into() });
+        }
+        names.clear();
         for f in &self.functions {
             let bad = |pc, why: String| Unsound { function: f.name.clone(), pc, why };
             if !names.insert(&f.name) {
@@ -99,6 +110,7 @@ impl Module {
             }
             Insn::Return(a) => is(a, f.result),
             Insn::Throw(a) => is(a, Rep::I64),
+            Insn::Read(x, g) | Insn::Write(x, g) => is(x, self.globals.get(g as usize).ok_or_else(|| format!("there is no global {g}"))?.ty),
             Insn::New(d, k) => self.record(k).and(is(d, Rep::Word)),
             Insn::Get(x, o, k, i) | Insn::Set(x, o, k, i) => {
                 let fields = self.record(k)?;

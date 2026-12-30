@@ -8,7 +8,7 @@ use crate::engine::{Caught, Event, Interpreter, Link, Running};
 use crate::expand::Cursor;
 use crate::heap::Heap;
 use crate::op::{Access, Compare, Op, Rep, V};
-use crate::plain::{Is, Plain, PlainFunction};
+use crate::plain::{Belief, Is, Plain, PlainFunction};
 use crate::stack::{Kind, Layout};
 use crate::steps::Step;
 use crate::{eval, text};
@@ -22,6 +22,11 @@ pub struct Program {
     memory: Box<[Cell<u8>]>,
     /// Machine code knows its address.
     heap: Box<Heap>,
+    globals: Box<[Cell<u64>]>,
+    /// How often each was given another value.
+    changes: Box<[Cell<u32>]>,
+    /// By function and instruction: whether what seldom happens there does often.
+    often: Box<[Box<[Cell<bool>]>]>,
     /// Of each function.
     steps: Vec<Box<[Step]>>,
 }
@@ -45,9 +50,49 @@ impl Layout for Numbers {
 }
 
 impl Program {
+    /// A global that was changed as often is one that changes.
+    const SETTLED: u32 = 3;
+
     pub fn new(module: Module) -> Result<Self, Unsound> {
         module.check()?;
-        Ok(Self { memory: vec![Cell::new(0); module.memory as usize].into(), heap: Box::default(), steps: module.functions.iter().map(Step::all).collect(), module })
+        Ok(Self {
+            memory: vec![Cell::new(0); module.memory as usize].into(),
+            heap: Box::default(),
+            globals: vec![Cell::new(0); module.globals.len()].into(),
+            changes: vec![Cell::new(0); module.globals.len()].into(),
+            often: module.functions.iter().map(|f| vec![Cell::new(false); f.code.len()].into()).collect(),
+            steps: module.functions.iter().map(Step::all).collect(),
+            module,
+        })
+    }
+
+    /// The value of a global.
+    pub fn global(&self, g: u32) -> u64 {
+        self.globals[g as usize].get()
+    }
+
+    /// Gives a global a value; what compiled code may have believed and is wrong now.
+    pub(crate) fn change(&self, g: u32, x: u64) -> Option<Belief> {
+        let settled = self.settled(g);
+        if self.globals[g as usize].replace(x) == x || !settled {
+            return None;
+        }
+        let changes = &self.changes[g as usize];
+        changes.set(changes.get() + 1);
+        Some(Belief::Constant(g))
+    }
+
+    /// Whether compiled code takes the global for a constant.
+    pub(crate) fn settled(&self, g: u32) -> bool {
+        self.changes[g as usize].get() < Self::SETTLED
+    }
+
+    pub(crate) fn global_address(&self, g: u32) -> u64 {
+        self.globals[g as usize].as_ptr().expose_provenance() as u64
+    }
+
+    pub(crate) fn often(&self, f: u32, pc: u32) -> bool {
+        self.often[f as usize][pc as usize].get()
     }
 
     pub fn module(&self) -> &Module {
@@ -108,7 +153,7 @@ impl Interpreter for Program {
     }
 
     fn source(&self, f: u32, link: Link) -> PlainFunction<'_> {
-        PlainFunction::new(&self.module, f, self.memory.as_ptr() as usize, link, &self.heap)
+        PlainFunction::new(self, f, link)
     }
 
     fn expand(&self, node: &Is, c: &mut Cursor<'_, Plain>) -> Option<V> {
@@ -141,8 +186,13 @@ impl Interpreter for Program {
         args.len() == types.len() && args.iter().zip(types).all(|(&x, &ty)| if ty == Rep::Word { x == 0 } else { eval::low(ty, x) == x })
     }
 
-    fn run(&self, frame: &mut Running<'_>) -> Event<Trap> {
+    fn run(&self, frame: &mut Running<'_>) -> Event<Trap, Belief> {
         Step::run(self, frame)
+    }
+
+    fn left(&self, f: u32, pc: u32) -> Option<Belief> {
+        let i = &self.module.functions[f as usize].code[pc as usize];
+        (PlainFunction::speculates(self, f, i) && !self.often[f as usize][pc as usize].replace(true)).then_some(Belief::Seldom(f, pc))
     }
 
     fn catch(&self, f: u32, pc: u32, trap: &Trap) -> Option<Caught> {

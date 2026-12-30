@@ -4,8 +4,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use functable::{MultiThreadExecutor, SingleThreadExecutor};
-use jellygas::{Engine, Isa, Module, Never, Program};
+use functable::{Executor, MultiThreadExecutor, SingleThreadExecutor};
+use jellygas::{After, Engine, Isa, Module, Never, Program};
 
 const RUNS: [(&str, &str, &[u64]); 6] = [
     ("floats", "mandelbrot", &[300, 200]),
@@ -61,5 +61,24 @@ fn main() {
             start.elapsed()
         });
         println!("compiled by {threads}{all:>25.3} ms");
+    }
+    println!();
+    // The first run of each, which is interpreted until its machine code is there: what the thread waits for
+    let exec = MultiThreadExecutor::from(NonZeroUsize::new(4).expect("some"));
+    for (file, name, args) in RUNS {
+        let m = module(file);
+        let f = m.function(name).expect("the function");
+        let [here, behind] = [false, true].map(|behind| {
+            least(|| {
+                exec.scope(|s| {
+                    let e = Engine::new(Program::new(m.clone()).expect("a sound module"), &backend, After(100)).expect("an engine");
+                    let mut e = if behind { e.behind(s) } else { e };
+                    let start = Instant::now();
+                    e.run(f, args, i64::MAX).expect("a result");
+                    start.elapsed()
+                })
+            })
+        });
+        println!("{name:<12}{here:>11.3} ms{behind:>11.3} ms");
     }
 }

@@ -54,6 +54,7 @@ impl Language for Toy {
     type Node = ToyNode;
     type Func = ();
     type Object = ();
+    type Assumption = ();
 }
 
 type G = Graph<Toy>;

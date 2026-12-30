@@ -26,6 +26,7 @@ impl Language for Toy {
     type Node = Check;
     type Func = &'static str;
     type Object = ();
+    type Assumption = ();
 }
 
 #[derive(Clone, Copy, Debug)]

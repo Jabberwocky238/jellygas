@@ -42,6 +42,7 @@ impl Language for Toy {
     type Node = ToyNode;
     type Func = &'static str;
     type Object = ();
+    type Assumption = ();
 }
 
 const WORD: Access = Access { bytes: 8, signed: false, anywhere: false };

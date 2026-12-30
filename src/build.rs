@@ -136,8 +136,9 @@ impl<S: Source> Known<S> {
         self.objects.retain(|o| seen.contains(&o.id));
     }
 
-    fn same_writes(&self, other: &Self) -> bool {
-        self.writes.iter().map(|w| (w.address, w.offset)).eq(other.writes.iter().map(|w| (w.address, w.offset)))
+    /// Whether both have put off stores to the same places, of values `fit` says yes to.
+    fn same_writes(&self, other: &Self, fit: impl Fn(V, V) -> bool) -> bool {
+        self.writes.len() == other.writes.len() && self.writes.iter().zip(&other.writes).all(|(a, b)| (a.address, a.offset) == (b.address, b.offset) && fit(a.value, b.value))
     }
 }
 
@@ -268,7 +269,7 @@ impl<S: Source> Act<S> {
         }
         frames.reverse();
         let writes = known.writes.iter().map(|w| (w.address, w.offset, slot(Some(w.value)))).collect();
-        FrameState { frames, objects, writes, owed: 0 }
+        FrameState { frames, objects, writes, awaits: None }
     }
 
     /// The value, or the object of the state it is; `made` are those that are in `objects` already.
@@ -363,10 +364,18 @@ impl<S: Source> Here<'_, S> {
         self.walk.state(self.act, self.pc + 1, &self.known)
     }
 
-    /// The frames of a call that has thrown, before a register is set: they go on after it, but have only what is read where it is caught.
-    pub fn state_thrown(&mut self) -> Fs {
-        let state = self.act.state(self.pc + 1, &self.known, |r| self.act.caught(self.pc, r));
-        self.walk.g.add_state(state)
+    /// The frames after a call that sets the register `ret`, before it is set: they wait for the result, or have what is read where something thrown is
+    /// caught.
+    pub fn state_called(&mut self, ret: usize) -> Fs {
+        let (act, pc) = (self.act, self.pc);
+        let after = &act.live[pc as usize + 1];
+        let state = act.state(pc + 1, &self.known, |r| r != ret && after.has(r) || act.caught(pc, r));
+        self.walk.g.add_state(FrameState { awaits: Some(op::index(ret)), ..state })
+    }
+
+    /// The code is right only as long as this holds.
+    pub fn assume(&mut self, a: <S::Language as Language>::Assumption) {
+        self.walk.g.assume(a);
     }
 
     /// Whether a call of `callee` may be gone into: it is small, and so is everything that was.
@@ -563,6 +572,11 @@ impl<L: Language> Walk<L> {
         self.g.add_state(state)
     }
 
+    /// Whether there is a type for both. One address can seem to be of two records where not both ways can be gone.
+    fn fit<S: Source<Language = L>>(&self, s: &S, a: V, b: V) -> bool {
+        s.join(self.g.inst(a).rep, self.g.inst(b).rep).is_some()
+    }
+
     fn charge<S: Source<Language = L>>(&mut self, act: &Act<S>, at: B, to: u32, known: &Known<S>) {
         let fs = self.state(act, to, known);
         self.g.push(at, Op::Charge(1), Rep::None);
@@ -702,7 +716,7 @@ impl<L: Language> Walk<L> {
         if head.known.writes.is_empty() {
             self.flush(s, act, to, from, known)?;
         }
-        if !head.known.same_writes(known) {
+        if !head.known.same_writes(known, |a, b| self.fit(s, a, b)) {
             return Ok(None);
         }
         let mut pairs: Vec<(V, V)> = Vec::new();
@@ -822,7 +836,7 @@ impl<L: Language> Walk<L> {
 
     /// Has the ways that meet agree on what is not made and what is put off: every spot has the same object on all of them, or a real value.
     fn unite<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, edges: &mut [Edge<S>]) -> Result<(), String> {
-        if edges.iter().any(|e| !e.known.same_writes(&edges[0].known)) {
+        if edges.iter().any(|e| !e.known.same_writes(&edges[0].known, |a, b| self.fit(s, a, b))) {
             for e in &mut *edges {
                 self.flush(s, act, to, e.from, &mut e.known)?;
             }

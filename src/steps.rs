@@ -8,13 +8,16 @@ use crate::bytecode::{Function, Insn, Kind, R, Trap};
 use crate::engine::{Event, Running};
 use crate::eval;
 use crate::op::Rep;
+use crate::plain::Belief;
 use crate::program::Program;
 
 /// Does what a step says and goes on, until something is for the engine to do.
 ///
 /// # Safety
 /// The step is one of the running function's of this program, and the registers are the frame's.
-type Handler = unsafe fn(&Program, *const Step, *mut u64, &mut Running<'_>) -> Event<Trap>;
+type Handler = unsafe fn(&Program, *const Step, *mut u64, &mut Running<'_>) -> Did;
+
+type Did = Event<Trap, Belief>;
 
 /// An instruction, ready to run.
 #[derive(Clone, Copy, Debug)]
@@ -46,14 +49,14 @@ macro_rules! handlers {
 }
 
 /// `HANDLERS` lists each by hand.
-const _: () = assert!(KINDS == 72, "a new kind needs its handlers");
+const _: () = assert!(KINDS == 74, "a new kind needs its handlers");
 
 type Handlers = JumpTable<Handler, { KINDS * 6 }>;
 
 /// By the place of the kind in [`kind`], and that of the type in `TYPES`.
 const HANDLERS: Handlers = {
     let t: Handlers = JumpTable::filled(step::<9, 0>);
-    let t = handlers!(t, all 0 1 2 3 4 5 6 7 8 9 10 65 66 67 68 69 70 71);
+    let t = handlers!(t, all 0 1 2 3 4 5 6 7 8 9 10 65 66 67 68 69 70 71 72 73);
     let t = handlers!(t, each 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37);
     handlers!(t, each 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64)
 };
@@ -79,7 +82,7 @@ impl Step {
             Insn::Const(_, x) => x,
             Insn::Call(..) => pc.into(),
             Insn::Convert(_, _, a) => place(ty(a)) as u64,
-            Insn::Load(.., x) | Insn::Store(.., x) | Insn::New(_, x) | Insn::Get(_, _, x, _) | Insn::Set(_, _, x, _) => x.into(),
+            Insn::Load(.., x) | Insn::Store(.., x) | Insn::New(_, x) | Insn::Get(_, _, x, _) | Insn::Set(_, _, x, _) | Insn::Read(_, x) | Insn::Write(_, x) => x.into(),
             _ => i.target().map_or(0, |t| (i64::from(t) - i64::from(pc)).cast_unsigned()),
         };
         let field = if let Insn::Get(.., n) | Insn::Set(.., n) = *i { n } else { 0 };
@@ -89,7 +92,7 @@ impl Step {
     }
 
     /// Runs a frame of the program.
-    pub(crate) fn run(program: &Program, frame: &mut Running<'_>) -> Event<Trap> {
+    pub(crate) fn run(program: &Program, frame: &mut Running<'_>) -> Did {
         let steps = program.steps(frame.func);
         assert!(frame.registers.len() >= program.module().functions[frame.func as usize].registers.len(), "a frame of function {}", frame.func);
         assert!((frame.pc as usize) < steps.len(), "function {} has no instruction {}", frame.func, frame.pc);
@@ -107,7 +110,7 @@ impl Step {
 /// # Safety
 /// As a [`Handler`].
 #[inline(always)]
-unsafe fn leave(p: &Program, s: *const Step, f: &mut Running<'_>, event: Event<Trap>) -> Event<Trap> {
+unsafe fn leave(p: &Program, s: *const Step, f: &mut Running<'_>, event: Did) -> Did {
     // SAFETY: both are of the function's steps
     let pc = unsafe { s.offset_from_unsigned(p.steps(f.func).as_ptr()) };
     f.pc = u32::try_from(pc).expect("an instruction");
@@ -116,7 +119,7 @@ unsafe fn leave(p: &Program, s: *const Step, f: &mut Running<'_>, event: Event<T
 
 #[cold]
 #[inline(never)]
-unsafe fn trap(p: &Program, s: *const Step, f: &mut Running<'_>, trap: Trap) -> Event<Trap> {
+unsafe fn trap(p: &Program, s: *const Step, f: &mut Running<'_>, trap: Trap) -> Did {
     unsafe { leave(p, s, f, Event::Trap(trap)) }
 }
 
@@ -134,7 +137,7 @@ macro_rules! go {
 
 /// [`Handler`] for the kind `K` with values of the type `T`.
 #[expect(clippy::cast_possible_wrap, clippy::cast_possible_truncation, reason = "a distance was made from an i64")]
-unsafe fn step<const K: usize, const T: usize>(p: &Program, s: *const Step, r: *mut u64, f: &mut Running<'_>) -> Event<Trap> {
+unsafe fn step<const K: usize, const T: usize>(p: &Program, s: *const Step, r: *mut u64, f: &mut Running<'_>) -> Did {
     // SAFETY: the module is sound: its registers are the frame's, targets are steps, and the last one does not go on
     unsafe {
         let i = &*s;
@@ -194,6 +197,14 @@ unsafe fn step<const K: usize, const T: usize>(p: &Program, s: *const Step, r: *
                 }
                 None => return trap(p, s, f, Trap::BadReference),
             },
+            Kind::Read => p.global(i.x as u32),
+            Kind::Write => {
+                let s = s.add(1);
+                if let Some(was) = p.change(i.x as u32, get(0)) {
+                    return leave(p, s, f, Event::Broken(was));
+                }
+                become ((*s).run)(p, s, r, f)
+            }
         };
         *r.add(usize::from(i.r[0])) = value;
         let s = s.add(1);

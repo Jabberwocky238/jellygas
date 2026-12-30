@@ -1,13 +1,14 @@
 //! `.j8c`: bytecode as bytes.
 //!
 //! ```text
-//! file     = "j8c\0" version:u8 memory:uint count:uint record* count:uint function*
+//! file     = "j8c\0" version:u8 memory:uint count:uint record* count:uint global* count:uint function*
 //! record   = name:(uint bytes) count:uint type*
+//! global   = name:(uint bytes) type
 //! function = name:(uint bytes) params:uint result:type count:uint type* count:uint insn* count:uint handler*
 //! handler  = from:uint to:uint target:uint register:uint
 //! type     = 0 bool | 1 i32 | 2 i64 | 3 f32 | 4 f64 | 5 ref
 //! insn     = number:u8 operand*           numbers and operands: `Kind`
-//! operand  = register, function, offset, record, field:uint | target:int, from the instruction itself
+//! operand  = register, function, offset, record, global, field:uint | target:int, from the instruction itself
 //!          | constant: a byte of a bool, an int of an integer, the bytes of a float, lowest first, nothing of a ref
 //!          | arguments: count:uint register*
 //! uint     = LEB128, 7 bits a byte, lowest first; int = a uint of 2n, or -2n - 1 of a negative n
@@ -15,8 +16,7 @@
 //!
 //! A module has exactly one such form: what differs from it, as a number with needless bytes, is no file.
 
-use crate::bytecode::{Function, Handler, Insn, Module, Record};
-use crate::bytecode::{Kind, Operand, Shape};
+use crate::bytecode::{Function, Global, Handler, Insn, Kind, Module, Operand, Record, Shape};
 use crate::check::Unsound;
 use crate::op::Rep;
 
@@ -81,19 +81,20 @@ impl Module {
         uint(&mut out, self.memory.into());
         uint(&mut out, self.records.len() as u64);
         for k in &self.records {
-            uint(&mut out, k.name.len() as u64);
-            out.extend(k.name.as_bytes());
-            uint(&mut out, k.fields.len() as u64);
-            out.extend(k.fields.iter().map(|&t| type_number(t)));
+            name(&mut out, &k.name);
+            types(&mut out, &k.fields);
+        }
+        uint(&mut out, self.globals.len() as u64);
+        for g in &self.globals {
+            name(&mut out, &g.name);
+            out.push(type_number(g.ty));
         }
         uint(&mut out, self.functions.len() as u64);
         for f in &self.functions {
-            uint(&mut out, f.name.len() as u64);
-            out.extend(f.name.as_bytes());
+            name(&mut out, &f.name);
             uint(&mut out, f.params.into());
             out.push(type_number(f.result));
-            uint(&mut out, f.registers.len() as u64);
-            out.extend(f.registers.iter().map(|&t| type_number(t)));
+            types(&mut out, &f.registers);
             uint(&mut out, f.code.len() as u64);
             for (pc, i) in (0..).zip(&f.code) {
                 insn(&mut out, f, pc, i);
@@ -120,6 +121,16 @@ fn uint(out: &mut Vec<u8>, mut n: u64) {
         n >>= 7;
     }
     out.push(n as u8);
+}
+
+fn name(out: &mut Vec<u8>, name: &str) {
+    uint(out, name.len() as u64);
+    out.extend(name.as_bytes());
+}
+
+fn types(out: &mut Vec<u8>, types: &[Rep]) {
+    uint(out, types.len() as u64);
+    out.extend(types.iter().map(|&t| type_number(t)));
 }
 
 fn int(out: &mut Vec<u8>, n: i64) {
@@ -212,7 +223,12 @@ impl Reader<'_> {
     }
 
     fn module(&mut self) -> Option<Module> {
-        Some(Module { memory: self.small()?, records: self.many(|r, _| Some(Record { name: r.name()?, fields: r.many(|r, _| r.ty())? }))?, functions: self.many(|r, _| r.function())? })
+        Some(Module {
+            memory: self.small()?,
+            records: self.many(|r, _| Some(Record { name: r.name()?, fields: r.many(|r, _| r.ty())? }))?,
+            globals: self.many(|r, _| Some(Global { name: r.name()?, ty: r.ty()? }))?,
+            functions: self.many(|r, _| r.function())?,
+        })
     }
 
     fn name(&mut self) -> Option<String> {
@@ -249,7 +265,7 @@ impl Reader<'_> {
                     _ => self.int()?.cast_unsigned(),
                 }),
                 Shape::Target => Operand::Number(u32::try_from(self.int()?.checked_add(pc.into())?).ok()?),
-                Shape::Offset | Shape::Function | Shape::Record | Shape::Field => Operand::Number(self.small()?),
+                Shape::Offset | Shape::Function | Shape::Record | Shape::Global | Shape::Field => Operand::Number(self.small()?),
                 Shape::Arguments => Operand::Arguments(self.many(|r, _| r.small())?),
             });
         }

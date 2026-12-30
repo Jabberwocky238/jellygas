@@ -15,6 +15,8 @@ pub struct Module {
     pub memory: u32,
     /// What objects are made of.
     pub records: Vec<Record>,
+    /// They start as 0 and stay between runs.
+    pub globals: Vec<Global>,
     pub functions: Vec<Function>,
 }
 
@@ -24,6 +26,15 @@ pub struct Record {
     /// No other record of the module has it.
     pub name: String,
     pub fields: Vec<Rep>,
+}
+
+/// A variable every function can reach. Compiled code takes it for a constant until it has been changed a few times.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Global {
+    /// No other global of the module has it.
+    pub name: String,
+    /// Not a reference.
+    pub ty: Rep,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +104,10 @@ pub enum Insn {
     Get(R, R, u32, u32),
     /// Its first register is the value.
     Set(R, R, u32, u32),
+    /// The value of a global.
+    Read(R, u32),
+    /// The register is the value.
+    Write(R, u32),
 }
 
 /// Why a run ended without a result.
@@ -149,6 +164,8 @@ pub(crate) enum Kind {
     New,
     Get,
     Set,
+    Read,
+    Write,
 }
 
 /// What an operand is.
@@ -159,6 +176,7 @@ pub(crate) enum Shape {
     Constant,
     Offset,
     Record,
+    Global,
     /// By its number.
     Field,
     Target,
@@ -177,7 +195,7 @@ pub(crate) enum Operand {
 
 impl Kind {
     /// The number of each instruction in a file, which never changes, and its name.
-    pub(crate) const ALL: [(u8, &str, Self); 68] = [
+    pub(crate) const ALL: [(u8, &str, Self); 70] = [
         (0x00, "const", Self::Const),
         (0x01, "mov", Self::Move),
         (0x02, "select", Self::Select),
@@ -246,6 +264,8 @@ impl Kind {
         (0x70, "new", Self::New),
         (0x71, "get", Self::Get),
         (0x72, "set", Self::Set),
+        (0x78, "read", Self::Read),
+        (0x79, "write", Self::Write),
     ];
     /// As `ALL`, of the instructions that store.
     pub(crate) const STORES: [(u8, &str, Self); 4] = [(0x68, "store8", Self::Store(1)), (0x69, "store16", Self::Store(2)), (0x6a, "store32", Self::Store(4)), (0x6b, "store64", Self::Store(8))];
@@ -275,7 +295,7 @@ impl Kind {
     }
 
     pub(crate) fn shape(self) -> &'static [Shape] {
-        use Shape::{Arguments, Constant, Field, Function, Offset, Record, Register, Target};
+        use Shape::{Arguments, Constant, Field, Function, Global, Offset, Record, Register, Target};
         match self {
             Self::Const => &[Register, Constant],
             Self::Move | Self::Unary(_) | Self::Convert(_) => &[Register, Register],
@@ -289,6 +309,7 @@ impl Kind {
             Self::Return | Self::Throw => &[Register],
             Self::Trap => &[],
             Self::New => &[Register, Record],
+            Self::Read | Self::Write => &[Register, Global],
             Self::Get | Self::Set => &[Register, Register, Record, Field],
         }
     }
@@ -319,6 +340,8 @@ impl Insn {
             Self::New(d, k) => (Kind::New, vec![Reg(d), Number(k)]),
             Self::Get(d, o, k, i) => (Kind::Get, vec![Reg(d), Reg(o), Number(k), Number(i)]),
             Self::Set(x, o, k, i) => (Kind::Set, vec![Reg(x), Reg(o), Number(k), Number(i)]),
+            Self::Read(d, g) => (Kind::Read, vec![Reg(d), Number(g)]),
+            Self::Write(x, g) => (Kind::Write, vec![Reg(x), Number(g)]),
         }
     }
 
@@ -346,6 +369,8 @@ impl Insn {
             (Kind::New, [Some(Reg(d)), Some(Number(k)), None, None]) => Self::New(d, k),
             (Kind::Get, [Some(Reg(d)), Some(Reg(o)), Some(Number(k)), Some(Number(i))]) => Self::Get(d, o, k, i),
             (Kind::Set, [Some(Reg(x)), Some(Reg(o)), Some(Number(k)), Some(Number(i))]) => Self::Set(x, o, k, i),
+            (Kind::Read, [Some(Reg(d)), Some(Number(g)), None, None]) => Self::Read(d, g),
+            (Kind::Write, [Some(Reg(x)), Some(Number(g)), None, None]) => Self::Write(x, g),
             (Kind::Throw, [Some(Reg(a)), None, None, None]) => Self::Throw(a),
             (Kind::Trap, [None, None, None, None]) => Self::Trap,
             _ => return None,
@@ -368,7 +393,7 @@ impl Insn {
     /// The register it writes.
     pub fn result(&self) -> Option<R> {
         match *self {
-            Self::Store(..) | Self::Set(..) | Self::Jump(_) | Self::If(..) | Self::Guard(..) | Self::Return(_) | Self::Trap | Self::Throw(_) => None,
+            Self::Store(..) | Self::Set(..) | Self::Write(..) | Self::Jump(_) | Self::If(..) | Self::Guard(..) | Self::Return(_) | Self::Trap | Self::Throw(_) => None,
             _ => self.registers().next(),
         }
     }

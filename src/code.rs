@@ -57,6 +57,14 @@ impl Code {
         self.entry(&c.name).ok_or_else(|| format!("{} has no entry", c.name))
     }
 
+    /// Takes away the code whose first exit has this number. Nothing runs it, and nothing enters it again.
+    pub fn remove(&mut self, first: u64) {
+        if let Some((id, _)) = self.blocks.remove(&first) {
+            self.cache.retire(id);
+            self.cache.collect();
+        }
+    }
+
     /// Where to call what is installed as `name`.
     pub fn entry(&self, name: &str) -> Option<*const u8> {
         self.cache.function(name).map(|f| core::ptr::with_exposed_provenance(usize::try_from(f.addr()).expect("an address")))

@@ -1,0 +1,136 @@
+; Globals: compiled code takes them for constants, and is thrown away when they change, also while it waits for a call.
+;! fresh(5) = 5 exits 0
+;! kept(3) = 0 exits 0
+;! around(7) = 7 exits 5
+;! caught(9) = 109 exits 51
+;! counts(100) = 4950
+;! inner(2) = 12
+;! kinds(true) = 2.5
+
+global g: i64
+global n: i64
+global flag: bool
+global half: f64
+global small: f32
+
+fn fresh(r0: i64) -> i64 {
+  reg r1: i64
+  read r1, g
+  add r0, r0, r1
+  ret r0
+}
+
+; The value it has is no change
+fn kept(r0: i64) -> i64 {
+  reg r1: i64
+  write r1, g
+  read r1, g
+  ret r1
+}
+
+fn put(r0: i64) -> i64 {
+  write r0, g
+  ret r0
+}
+
+; What it read is wrong once the call returns, which is too deep to be gone into
+fn around(r0: i64) -> i64 {
+  reg r1, r2: i64
+  read r1, g
+  const r2, 9
+  call r2, far, r0, r2
+  read r1, g
+  add r1, r1, r2
+  sub r1, r1, r0
+  ret r1
+}
+
+fn far(r0: i64, r1: i64) -> i64 {
+  reg r2, r3: i64
+  reg r4: bool
+  eq r4, r1, r2
+  if r4, on
+  const r2, -1
+  add r1, r1, r2
+  read r3, g
+  call r1, far, r0, r1
+  read r3, g
+  ret r3
+on:
+  write r0, g
+  ret r0
+}
+
+fn throws(r0: i64, r1: i64) -> i64 {
+  reg r2: i64
+  reg r3: bool
+  eq r3, r1, r2
+  if r3, on
+  const r2, -1
+  add r1, r1, r2
+  call r1, throws, r0, r1
+  ret r1
+on:
+  write r0, g
+  throw r0
+}
+
+; The register of the result keeps its value when the call throws
+fn caught(r0: i64) -> i64 {
+  reg r1, r2, r3: i64
+  catch from, to, late, r3
+  const r1, 100
+from:
+  call r1, throws, r0, r1
+to:
+  ret r1
+late:
+  read r2, g
+  add r1, r1, r2
+  ret r1
+}
+
+fn counts(r0: i64) -> i64 {
+  reg r1, r2, r3, r4: i64
+  reg r5: bool
+  const r4, 1
+  write r1, n
+loop:
+  read r1, n
+  lt r5, r1, r0
+  ifnot r5, done
+  add r2, r2, r1
+  add r1, r1, r4
+  write r1, n
+  jump loop
+done:
+  ret r2
+}
+
+fn inner(r0: i64) -> i64 {
+  reg r1, r2: i64
+  const r1, 10
+  call r2, put, r1
+  read r1, g
+  add r0, r0, r1
+  ret r0
+}
+
+fn kinds(r0: bool) -> f64 {
+  reg r1: bool
+  reg r2: f64
+  reg r3: f32
+  write r0, flag
+  read r1, flag
+  ifnot r1, no
+  const r2, 2.5
+  write r2, half
+  round r3, r2
+  write r3, small
+  read r3, small
+  round r2, r3
+  ret r2
+no:
+  read r2, half
+  ret r2
+}
