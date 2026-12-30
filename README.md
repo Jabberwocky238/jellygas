@@ -67,7 +67,7 @@ Every point that may exit has a `FrameState`: the instruction the interpreter go
 | `opt` | `opt.rs` `expand.rs` |
 | `backend` | `unit.rs` `lower.rs` `native.rs` `code.rs` |
 | `stack` | `stack.rs` |
-| `engine` | `engine.rs` |
+| `engine` | `engine.rs` `inbox.rs` (machine code made in the background comes back through it, without locks) |
 | `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs` (building graphs) `program.rs` `steps.rs` (interpreting) |
 
 ### Core types and traits
@@ -78,7 +78,8 @@ Every point that may exit has a `FrameState`: the instruction the interpreter go
 | `Source` / `Fact` | `build` | the language | What an instruction reads and writes, where it jumps, how it becomes nodes; which calls can be inlined; when a fact stops holding |
 | `Layout` | `stack` | the language | How many registers a frame has, and whether each is a reference |
 | `Interpreter` | `engine` | the language | Going on from the top frame; where something thrown is caught |
-| `Policy` | `engine` | the engine has a default | After how many runs to compile |
+| `Policy` | `engine` | the engine has a default | After how many runs to compile; after how many exits at one place to compile again |
+| `Background` | `engine` | `Scope` of functable | Where to compile while the interpreter goes on |
 
 | Struct | What it is |
 |---|---|
@@ -87,6 +88,17 @@ Every point that may exit has a `FrameState`: the instruction the interpreter go
 | `Stack<C>` | All frames, in one contiguous run of words |
 | `Code` | Installed machine code and its exits |
 | `Engine<I, P>` | Holds the stack, the machine code, and the graph and counters of each function; `I` is the interpreter, `P` the `Policy` |
+
+### Assumptions: invalidation, compiling again, compiling in the background
+
+Machine code may take things for granted. `Here::assume` notes them while the graph is built (`Language::Assumption`: what they are is up to the language).
+
+- **Invalidation**: when one holds no more (`Event::Broken` from the interpreter, or `Engine::invalidate` from outside), the code that relies on it is not
+  entered any more. Code that waits for a call goes back to the interpreter with the result when that returns. The memory is freed once nothing runs it.
+- **Compiling again**: after `Policy::patience` exits at one place the engine asks `Interpreter::left` whether to give up what was assumed there. If so the
+  code is invalidated, and the next graph does without the guess. If the same code would come out, nothing happens, so it does not go round in circles.
+- **In the background**: after `Engine::behind(scope)` graphs are built on the interpreter's thread and turned into machine code on others, while the
+  interpreter goes on. What relies on something that has changed by then is dropped.
 
 ### Where functable is used
 
@@ -122,7 +134,7 @@ Fusing a comparison with the jump after it was tried: some programs got a tenth 
 - [x] A bytecode of its own (`.j8c`, `.j8s`), with interpreter and machine code checked against each other
 - [x] The interpreter goes by tail calls through functable's table; several functions compile at the same time
 - [ ] Sharing the code that saves values between exits
-- [ ] Invalidating machine code, recompiling after repeated exits, compiling in the background
+- [x] Invalidation of machine code, compiling again after repeated exits, compiling in the background
 - [ ] Moving j8 to this engine and deleting `j8ir`
 
 ## From bytecode to machine code

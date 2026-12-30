@@ -67,7 +67,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | `opt` | `opt.rs` `expand.rs` |
 | `backend` | `unit.rs` `lower.rs` `native.rs` `code.rs` |
 | `stack` | `stack.rs` |
-| `engine` | `engine.rs` |
+| `engine` | `engine.rs` `inbox.rs`（后台编完的机器码从这里交回，无锁） |
 | `bytecode` | `bytecode.rs` `check.rs` `binary.rs` `text.rs` `eval.rs` `heap.rs` `plain.rs`（构图） `program.rs` `steps.rs`（解释） |
 
 ### 核心类型和 trait
@@ -78,7 +78,8 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | `Source` / `Fact` | `build` | 语言 | 指令读写什么、跳到哪、怎么变成节点；哪些调用可以内联；事实何时失效 |
 | `Layout` | `stack` | 语言 | 帧有几个寄存器、每个是不是引用 |
 | `Interpreter` | `engine` | 语言 | 从栈顶那一帧接着跑；抛出的东西在哪接住 |
-| `Policy` | `engine` | 引擎有缺省 | 跑了多少次该编译 |
+| `Policy` | `engine` | 引擎有缺省 | 跑了多少次该编译；同一处退出多少次就该重编 |
+| `Background` | `engine` | functable 的 `Scope` | 在哪编译，解释器不等它 |
 
 | 结构体 | 是什么 |
 |---|---|
@@ -87,6 +88,16 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 | `Stack<C>` | 所有帧，一段连续的字 |
 | `Code` | 装好的机器码和它们的出口 |
 | `Engine<I, P>` | 拿着栈、机器码、每个函数的图和计数；`I` 是解释器，`P` 是 `Policy` |
+
+### 前提：作废、重编、后台编译
+
+机器码可以认定一些事一直成立，构图时用 `Here::assume` 记下（`Language::Assumption`，是什么由语言定）。三件事都靠它：
+
+- **作废**：前提不再成立（解释器给出 `Event::Broken`，或从外面调 `Engine::invalidate`），依赖它的机器码不再进入；正在等调用返回的那些，
+  返回时带着结果退回解释器；最后一份跑完就释放内存。
+- **重编**：同一处退出到 `Policy::patience` 次，引擎问 `Interpreter::left`：那里认定过的事是否该放弃。是就按作废处理，下次热了重编，新图不再做
+  这个推测；语言说再编也一样就不动，所以不会反复重编。
+- **后台编译**：`Engine::behind(scope)` 之后，构图在解释器的线程上，生成机器码在别的线程上，期间继续解释。编完时前提已经不成立的，丢掉。
 
 ### functable 用在哪
 
@@ -122,7 +133,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 - [x] 自己的字节码（`.j8c`、`.j8s`），解释执行与机器码对照
 - [x] 解释器按 functable 的表尾调用；几个函数同时编译
 - [ ] 出口之间共用存值的代码
-- [ ] 机器码的失效、反复退出后重编、后台编译
+- [x] 机器码的作废、反复退出后重编、后台编译
 - [ ] j8 换用本引擎，删去 `j8ir`
 
 ## 一个函数的路
