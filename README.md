@@ -2,16 +2,75 @@
 
 给托管语言用的推测式 JIT 引擎。第一个使用者是 [j8](https://github.com/0x00-Community/j8)（JS 与 WebAssembly）。
 
-## 边界
+## 架构
 
-| 层 | 管什么 |
-|---|---|
-| mliruno | 指令选择、寄存器分配、可执行内存、出口表 |
-| **jellygas** | 字节码到图的通用构图、图与优化、守卫与帧状态、执行栈、退回解释器、内联、分层编译；别处不出现 mliruno |
-| 语言（j8） | 对象、内置函数；每条指令读写什么、跳到哪、做什么、怎么变成节点 |
+```
+j8（语言层）                    bytecode：自己的字节码 .j8s / .j8c
+JS、wasm 语义，还没接入          独立测试用，已接入
+        │                              │
+        └──────────────┬───────────────┘
+                       │  实现 trait：Language / Source / Layout / Interpreter
+                       ▼
+┌─ jellygas ───────────────────────────────────────────────
+│  engine    把下面几层串起来：何时编译、进入机器码、退出后恢复帧
+│    │
+│    ├──► build ──► graph ◄── opt（优化、展开）
+│    │                ▲
+│    ├──► stack       │
+│    │                │
+│    └──► backend ────┘   降级、装入、出口
+└────────────┼─────────────────────────────────────────────
+             ▼
+mliruno      指令选择、寄存器分配、可执行内存、出口表
+```
 
-引擎里不出现任何语言的概念。语言实现 `Language`，给出自己的节点（`Node`）、函数名和对象种类；引擎只问一个节点用了哪些值、
-退回到哪个帧状态、有什么副作用（`Effect`）。不依赖 `j8*`，也不依赖 paragc。
+箭头是依赖方向，只能照着走：
+
+| 层 | 管什么 | 可以用 |
+|---|---|---|
+| `frame` | 帧的定义，图和栈共用 | 无 |
+| `graph` | SSA 图、操作、帧状态、合法性检查 | `frame` |
+| `build` | 字节码到图：控制流、合并、循环、内联、虚拟对象、推迟的写入 | `graph` `frame` |
+| `opt` | 化简 phi、循环外提、删死代码、展开语言节点 | `graph` |
+| `backend` | 图到机器码、装入、出口；**只有这层出现 mliruno** | `graph` |
+| `stack` | 帧、寄存器窗口、调用、退栈、给回收器看引用 | `frame` |
+| `engine` | 热度、触发编译、进入机器码、退出后恢复帧 | 以上各层 |
+| `bytecode` | 自己的字节码；对引擎来说只是一种语言 | 以上各层 |
+
+引擎里不出现任何语言的概念，不依赖 `j8*`，也不依赖 paragc。
+
+### 一个函数怎么跑
+
+```
+字节码 ──► 解释执行（帧在 Stack 上）◄──── 恢复帧，从那条指令接着跑
+   │                                               ▲
+   │ 热了                                          │
+   ▼                                               │
+build ──► optimize ──► expand ──► compile ──► 机器码 ── 守卫不成立、燃料用完、陷阱
+                                                   │
+                                                   └── 正常返回
+```
+
+每个可能退出的点都有一个 `FrameState`：解释器该从哪条指令、带哪些值接着跑。`build` 产生它，`engine` 按它在 `stack` 上恢复帧。
+
+### 文件（目标，还没搬）
+
+现在 `src/` 是平铺的，`engine` 的内容还在 `machine.rs` 里。要搬成：
+
+```
+src/
+  lib.rs            只有模块声明和 pub use
+  frame.rs          Frame、Slot
+  graph/            graph.rs  op.rs  state.rs  order.rs  verify.rs
+  build/            source.rs（trait）  flow.rs（分块、活跃）  walk.rs  merge.rs  inline.rs  heap.rs（虚拟对象、推迟的写入）
+  opt/              pass.rs（trait）  phi.rs  hoist.rs  dead.rs  expand.rs
+  backend/          lower.rs  unit.rs  native.rs  code.rs
+  stack/            stack.rs  layout.rs（trait）  unwind.rs
+  engine/           engine.rs  interpreter.rs（trait）  restore.rs  tier.rs（trait）
+  bytecode/         insn.rs  check.rs  binary.rs  text.rs  eval.rs  source.rs  interpreter.rs
+tests/
+  layers.rs         查每层只用了上表允许的层，mliruno 只在 backend/ 里
+```
 
 ## 现状
 
