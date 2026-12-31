@@ -44,7 +44,7 @@ impl Context {
     }
 }
 
-/// The runtime's side. Both functions take the address of the context first and give a word, by the C calling convention.
+/// The runtime's side. Both functions take the address of the context first and give a word; they are [`native_fn!`](crate::native_fn)s.
 #[derive(Clone, Copy, Debug)]
 pub struct Host {
     /// Goes on in the interpreter from `Context::exit`; what it gives is what the function returns, so a caller need not know which of the two ran. It also
@@ -546,15 +546,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             Op::Convert(op, a) => self.convert(*op, *a, rep)?,
             Op::Select(c, a, b) => {
                 let (c, a, b) = (self.value(*c)?, self.value(*a)?, self.value(*b)?);
-                if rep == Rep::Bool {
-                    // As `i1` it may be taken for a condition in two parts, and on x86 mliruno can then leave a compare that nothing selects
-                    let (a, b) = (self.bits(a, rep, Rep::I32)?, self.bits(b, rep, Rep::I32)?);
-                    let x = self.out.select(c, a, b);
-                    let zero = self.int(Rep::I32, 0);
-                    self.out.icmp(ICmpPredicate::Ne, x, zero)
-                } else {
-                    self.out.select(c, a, b)
-                }
+                self.out.select(c, a, b)
             }
             Op::Load(access, p, offset) => self.load(*access, *p, *offset, rep)?,
             Op::Store(access, p, offset, x) => {

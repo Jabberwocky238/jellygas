@@ -278,12 +278,16 @@ fn checks(g: &Graph<Cells>) -> usize {
 
 const LEFT: u64 = 0xDEAD;
 
-extern "C" fn resume(_: *mut Context) -> u64 {
-    LEFT
+jellygas::native_fn! {
+    fn resume(_: *mut Context) -> u64 {
+        LEFT
+    }
 }
 
-extern "C" fn poll(_: *mut Context) -> u64 {
-    0
+jellygas::native_fn! {
+    fn poll(_: *mut Context) -> u64 {
+        0
+    }
 }
 
 /// What the code gives for `n`, and what it leaves in the cells.
@@ -301,7 +305,7 @@ fn run(mut g: Graph<Cells>, mut cells: [u64; 2], n: u64) -> (u64, [u64; 2]) {
     let made = BACKEND.with(|b| b.compile(&g, "f", 3, &host)).unwrap_or_else(|e| panic!("{e}\n{}", g.dump()));
     let mut code = Code::new().expect("a code cache");
     let at = code.install(made).expect("memory");
-    let f: extern "C" fn(*mut Context, *mut u64, u64) -> u64 = unsafe { core::mem::transmute(at) };
+    let f: jellygas::native_fn!(fn(*mut Context, *mut u64, u64) -> u64) = unsafe { core::mem::transmute(at) };
     let mut cx = Box::new(Context::new(1_000_000));
     (f(&raw mut *cx, cells.as_mut_ptr(), n), cells)
 }

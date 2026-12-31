@@ -143,7 +143,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 3. `expand`：语言把自己的节点换成引擎的操作；可以再 `optimize` 一次。
 4. `Backend::compile` 给出机器码和出口，`Code::install` 装入。
 
-机器码是 C 调用约定的函数：参数和返回值都是 64 位字，第一个参数是 `Context` 的地址。守卫不成立时，它把帧状态要用的值写进
+机器码是 C 调用约定的函数（x86-64 Windows 上是 System V 约定；对得上的函数和指针用 `native_fn!` 声明）：参数和返回值都是 64 位字，第一个参数是 `Context` 的地址。守卫不成立时，它把帧状态要用的值写进
 `Context::values`、出口编号写进 `Context::exit`，再调 `Host::resume`；解释器接着跑出来的结果就是这个函数的返回值，调用者不用区分。
 
 ## 自己的字节码

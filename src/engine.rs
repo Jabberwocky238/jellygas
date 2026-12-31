@@ -182,7 +182,7 @@ struct Shared {
 /// Calls between functions in machine code: words by way of the context.
 #[derive(Clone, Copy, Debug)]
 pub struct Link {
-    /// Of `extern "C" fn(*mut Shared, function, level) -> word`.
+    /// Of `native_fn!(fn(*mut Shared, function, level) -> word)`.
     call: usize,
 }
 
@@ -262,7 +262,7 @@ type Number = u64;
 /// Machine code to enter.
 #[derive(Clone, Copy)]
 struct Entry {
-    run: extern "C" fn(*mut Shared) -> u64,
+    run: native_fn!(fn(*mut Shared) -> u64),
     number: Number,
 }
 
@@ -439,7 +439,7 @@ where
         })?;
         self.made.borrow_mut().insert(number, Made { f, graph, left: BTreeMap::new() });
         // SAFETY: that is how it was compiled
-        let entry = Entry { run: unsafe { core::mem::transmute::<*const u8, extern "C" fn(*mut Shared) -> u64>(entry) }, number };
+        let entry = Entry { run: unsafe { core::mem::transmute::<*const u8, native_fn!(fn(*mut Shared) -> u64)>(entry) }, number };
         self.units.borrow_mut()[f as usize].places.insert(pc, Place::Ready(entry));
         Ok(())
     }
@@ -847,34 +847,40 @@ where
     unsafe { &*(*shared).engine.cast() }
 }
 
-extern "C" fn resume<'b, I: Interpreter, P: Policy>(shared: *mut Shared) -> u64
-where
-    I::Language: 'b,
-{
-    let e: &Engine<'b, I, P> = unsafe { engine(shared) };
-    e.answer(e.resume())
-}
-
-/// Only fuel is polled for, and it is spent.
-extern "C" fn poll(_: *mut Shared) -> u64 {
-    1
-}
-
-extern "C" fn call<'b, I: Interpreter, P: Policy>(shared: *mut Shared, f: u32, level: u64) -> u64
-where
-    I::Language: 'b,
-{
-    let e: &Engine<'b, I, P> = unsafe { engine(shared) };
-    let n = e.interpreter.arguments(f);
-    let args: Vec<u64> = e.shared(|s| {
-        s.depth += level;
-        s.cx.values[..n].to_vec()
-    });
-    let x = e.invoke(f, &args);
-    e.shared(|s| s.depth -= level);
-    if let (Ok(x), Some((_, true))) = (&x, e.running.borrow().last()) {
-        e.result.set(*x);
-        e.shared(|s| s.leave = 1);
+native_fn! {
+    fn resume<'b, I: Interpreter, P: Policy>(shared: *mut Shared) -> u64
+    where
+        I::Language: 'b,
+    {
+        let e: &Engine<'b, I, P> = unsafe { engine(shared) };
+        e.answer(e.resume())
     }
-    e.answer(x)
+}
+
+// Only fuel is polled for, and it is spent
+native_fn! {
+    fn poll(_: *mut Shared) -> u64 {
+        1
+    }
+}
+
+native_fn! {
+    fn call<'b, I: Interpreter, P: Policy>(shared: *mut Shared, f: u32, level: u64) -> u64
+    where
+        I::Language: 'b,
+    {
+        let e: &Engine<'b, I, P> = unsafe { engine(shared) };
+        let n = e.interpreter.arguments(f);
+        let args: Vec<u64> = e.shared(|s| {
+            s.depth += level;
+            s.cx.values[..n].to_vec()
+        });
+        let x = e.invoke(f, &args);
+        e.shared(|s| s.depth -= level);
+        if let (Ok(x), Some((_, true))) = (&x, e.running.borrow().last()) {
+            e.result.set(*x);
+            e.shared(|s| s.leave = 1);
+        }
+        e.answer(x)
+    }
 }

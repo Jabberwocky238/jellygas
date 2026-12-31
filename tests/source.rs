@@ -48,16 +48,20 @@ struct Machine {
     asked: u64,
 }
 
-/// Gives a new budget, and how often it did; 0 when it was too often.
-extern "C" fn ask(m: *mut Machine) -> u64 {
-    let m = unsafe { &mut *m };
-    m.context.budget += BUDGET;
-    m.asked += 1;
-    if m.asked > MOST { 0 } else { m.asked }
+// Gives a new budget, and how often it did; 0 when it was too often.
+jellygas::native_fn! {
+    fn ask(m: *mut Machine) -> u64 {
+        let m = unsafe { &mut *m };
+        m.context.budget += BUDGET;
+        m.asked += 1;
+        if m.asked > MOST { 0 } else { m.asked }
+    }
 }
 
-extern "C" fn never(_: *mut Context) -> u64 {
-    unreachable!("nothing goes back")
+jellygas::native_fn! {
+    fn never(_: *mut Context) -> u64 {
+        unreachable!("nothing goes back")
+    }
 }
 
 struct Code(Vec<I>);
@@ -260,7 +264,7 @@ impl Compiler {
         let made = self.backend.compile(&g, "f", 4, &self.host).unwrap_or_else(|e| panic!("{e}: {:?}", code.0));
         assert!(made.exits().is_empty(), "nothing goes back");
         let entry = installed.install(made).expect("installed");
-        let run: extern "C" fn(*mut Machine, u64, u64, u64) -> u64 = unsafe { core::mem::transmute(entry) };
+        let run: jellygas::native_fn!(fn(*mut Machine, u64, u64, u64) -> u64) = unsafe { core::mem::transmute(entry) };
         for &start in starts {
             for (a, b) in [(0, 0), (1, 9), (30, 4)] {
                 let (want, left) = code.interpret(start, a, b);
@@ -321,6 +325,25 @@ fn what_is_not_reserved_has_no_address() {
     assert!(c.backend.compile(&g, "f", 1, &c.host).is_err());
     g.reserve(3);
     assert!(c.backend.compile(&g, "f", 1, &c.host).is_ok());
+}
+
+/// Of what is reserved the last word, which is written and read.
+fn reserving(words: u32) -> Graph<Stops> {
+    let mut g: Graph<Stops> = Graph::default();
+    g.reserve(words);
+    let (at, x) = (g.push(0, Op::Reserved(words - 1), Rep::I64), g.push(0, Op::Bits(7), Rep::I64));
+    g.push(0, Op::Store(Access::WORD, at, 0, x), Rep::None);
+    let v = g.push(0, Op::Load(Access::WORD, at, 0), Rep::I64);
+    g.push(0, Op::Return(v), Rep::None);
+    g
+}
+
+/// The stack of a thread on Windows grows page by page, which the code does not see to.
+#[test]
+fn a_frame_of_a_page_is_refused_on_windows() {
+    let c = Compiler::default();
+    assert!(c.backend.compile(&reserving(256), "f", 1, &c.host).is_ok());
+    assert_eq!(c.backend.compile(&reserving(1024), "f", 1, &c.host).is_err(), cfg!(windows));
 }
 
 struct Random(u64);

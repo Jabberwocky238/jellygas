@@ -10,10 +10,12 @@ pub struct Heap {
 
 impl Heap {
     /// [`make`](Self::make) for machine code.
-    pub(crate) const MAKE: extern "C" fn(&Self, u64, u64) -> u64 = Self::make_for_code;
+    pub(crate) const MAKE: native_fn!(fn(&Self, u64, u64) -> u64) = Self::make_for_code;
 
-    extern "C" fn make_for_code(&self, record: u64, fields: u64) -> u64 {
-        self.make(u32::try_from(record).expect("a record"), usize::try_from(fields).expect("a few fields"))
+    native_fn! {
+        fn make_for_code(&self, record: u64, fields: u64) -> u64 {
+            self.make(u32::try_from(record).expect("a record"), usize::try_from(fields).expect("a few fields"))
+        }
     }
 
     /// How many there are.

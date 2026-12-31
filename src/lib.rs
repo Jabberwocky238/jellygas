@@ -9,6 +9,21 @@
 #![feature(explicit_tail_calls)]
 #![expect(incomplete_features, reason = "tail calls, which the interpreter goes from step to step by")]
 
+/// A function machine code calls, or is, in the calling convention it is made for: an item, `native_fn! { fn f(x: u64) -> u64 { … } }`, or the type of a pointer,
+/// `native_fn!(fn(u64) -> u64)`. That is C's, except on x86-64 Windows: machine code goes by the System V convention on every x86-64.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[macro_export]
+macro_rules! native_fn {
+    (fn $($rest:tt)*) => { extern "C" fn $($rest)* };
+}
+/// A function machine code calls, or is, in the calling convention it is made for: an item, `native_fn! { fn f(x: u64) -> u64 { … } }`, or the type of a pointer,
+/// `native_fn!(fn(u64) -> u64)`. That is C's, except on x86-64 Windows: machine code goes by the System V convention on every x86-64.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[macro_export]
+macro_rules! native_fn {
+    (fn $($rest:tt)*) => { extern "sysv64" fn $($rest)* };
+}
+
 mod binary;
 mod build;
 mod bytecode;

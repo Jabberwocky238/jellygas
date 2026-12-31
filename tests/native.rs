@@ -71,21 +71,27 @@ thread_local! {
     static ASKED: RefCell<(usize, u64)> = const { RefCell::new((0, 0)) };
 }
 
-extern "C" fn resume(_: *mut Context) -> u64 {
-    RESUMED
+jellygas::native_fn! {
+    fn resume(_: *mut Context) -> u64 {
+        RESUMED
+    }
 }
 
-/// Counts the polls; answers what the test wants, with a new budget.
-extern "C" fn poll(cx: *mut Context) -> u64 {
-    unsafe { (*cx).budget = 10 };
-    ASKED.with_borrow_mut(|a| {
-        a.0 += 1;
-        a.1
-    })
+// Counts the polls; answers what the test wants, with a new budget.
+jellygas::native_fn! {
+    fn poll(cx: *mut Context) -> u64 {
+        unsafe { (*cx).budget = 10 };
+        ASKED.with_borrow_mut(|a| {
+            a.0 += 1;
+            a.1
+        })
+    }
 }
 
-extern "C" fn slow_sum(a: u64, b: u64) -> u64 {
-    a.wrapping_mul(1000).wrapping_add(b)
+jellygas::native_fn! {
+    fn slow_sum(a: u64, b: u64) -> u64 {
+        a.wrapping_mul(1000).wrapping_add(b)
+    }
 }
 
 struct Code {
@@ -110,7 +116,7 @@ impl Code {
     }
 
     fn run(&mut self, a: u64, b: u64) -> u64 {
-        let f: extern "C" fn(*mut Context, u64, u64) -> u64 = unsafe { core::mem::transmute(self.at) };
+        let f: jellygas::native_fn!(fn(*mut Context, u64, u64) -> u64) = unsafe { core::mem::transmute(self.at) };
         f(&raw mut *self.cx, a, b)
     }
 
@@ -672,7 +678,7 @@ fn a_newer_code_is_reached_by_the_old_entry_and_every_exit_is_found() {
     assert_eq!(next, 1);
     assert!(code.install(gives(2, 0)).is_err(), "the exit 0 is taken");
     let mut cx = Box::new(Context::new(1000));
-    let f: extern "C" fn(*mut Context, u64, u64) -> u64 = unsafe { core::mem::transmute(old) };
+    let f: jellygas::native_fn!(fn(*mut Context, u64, u64) -> u64) = unsafe { core::mem::transmute(old) };
     assert_eq!(f(&raw mut *cx, 0, 0), 1);
     code.install(gives(2, next)).expect("memory");
     assert_eq!(code.entry("f"), Some(old));
@@ -822,7 +828,7 @@ fn the_runtimes_own_fields_come_before_the_values_and_code_has_an_address_of_its
     };
     let mut cx = Box::new(Context::with(0, [5, 6, 7u64]));
     let mut run = |at: *const u8, a: u64| {
-        let f: extern "C" fn(*mut Context<[u64; 3]>, u64, u64) -> u64 = unsafe { core::mem::transmute(at) };
+        let f: jellygas::native_fn!(fn(*mut Context<[u64; 3]>, u64, u64) -> u64) = unsafe { core::mem::transmute(at) };
         let given = f(&raw mut *cx, a, 0);
         (given, cx.exit, cx.own)
     };
