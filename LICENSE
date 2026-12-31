@@ -660,3 +660,32 @@ if any, to sign a "copyright disclaimer" for the program, if necessary.
 For more information on this, and how to apply and follow the GNU AGPL, see
 <https://www.gnu.org/licenses/>.
 
+
+
+--- jellygas Exception to the GNU Affero General Public License version 3 ---
+
+Copyright (C) 2026 Jabberwocky238
+
+jellygas is licensed under the GNU Affero General Public License, version 3
+only, with the following additional permission under section 7 of that license.
+
+As a special exception, the copyright holders of jellygas give you permission
+to combine or link jellygas, modified or not, with independent modules, and to
+convey the resulting work, or let users interact with it through a network,
+under terms of your choice for those independent modules, whatever their
+license. An independent module is one that is not derived from or based on
+jellygas; using the interfaces jellygas exports, implementing its traits, or
+expanding its macros and generic code does not by itself make a module derived
+from or based on jellygas.
+
+jellygas itself, and any modified version of it, stays under the GNU Affero
+General Public License, version 3 only: its requirements, including those on
+the Corresponding Source and section 13, apply to the jellygas part of the
+resulting work and to nothing else in it.
+
+Machine code and bytecode that jellygas makes from your input are not covered
+by the license of jellygas.
+
+If you modify jellygas, you may extend this exception to your version of it,
+but you are not obliged to do so. If you do not wish to do so, delete this
+exception statement from your version.

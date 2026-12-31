@@ -196,4 +196,4 @@ cargo test
 
 ## 许可证
 
-[AGPL-3.0-only](LICENSE)。
+[AGPL-3.0-only，带例外条款](LICENSE)：使用 jellygas 的程序可以用任何许可证；jellygas 本身和对它的修改仍是 AGPL。

@@ -199,4 +199,5 @@ cargo test
 
 ## License
 
-[AGPL-3.0-only](LICENSE).
+[AGPL-3.0-only with an exception](LICENSE): a program that uses jellygas may have any license; jellygas itself, and changes to it, stay
+under the AGPL.
