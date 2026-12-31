@@ -152,6 +152,17 @@ pub trait Node {
     }
 }
 
+/// Of a language without operations of its own.
+impl Node for core::convert::Infallible {
+    fn operands(&self, _: &mut dyn FnMut(V)) {
+        match *self {}
+    }
+
+    fn operands_mut(&mut self, _: &mut dyn FnMut(&mut V)) {
+        match *self {}
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op<N> {
     /// These bits, as a value of the instruction's type.
@@ -176,8 +187,12 @@ pub enum Op<N> {
     Call(V, Vec<V>),
     /// Takes the price of this many instructions of the interpreter from the budget.
     Charge(u32),
+    /// What is left of it: read anew each time, as somebody else may set it.
+    Budget,
     /// Goes back to the interpreter when the budget is spent or somebody waits.
     Poll(Fs),
+    /// The address of a word the function has on the stack, one of those it has [`reserve`](crate::Graph::reserve)d.
+    Reserved(u32),
     Language(N),
     Jump(B),
     Branch(V, B, B),
@@ -190,7 +205,7 @@ pub enum Op<N> {
 macro_rules! operands {
     ($op:expr, $f:ident, $n:ident => $language:expr) => {
         match $op {
-            Op::Bits(_) | Op::Param(_) | Op::Charge(_) | Op::Poll(_) | Op::Jump(_) | Op::Deopt(_) => {}
+            Op::Bits(_) | Op::Param(_) | Op::Charge(_) | Op::Budget | Op::Poll(_) | Op::Reserved(_) | Op::Jump(_) | Op::Deopt(_) => {}
             Op::Phi(vs) => vs.into_iter().for_each(&mut $f),
             Op::Unary(_, a) | Op::Convert(_, a) | Op::Load(_, a, _) | Op::Check(a, ..) | Op::Branch(a, ..) | Op::Return(a) => $f(a),
             Op::Binary(_, a, b) | Op::Overflowing(_, a, b, _) | Op::Compare(_, a, b) | Op::Store(_, a, _, b) => {
@@ -252,13 +267,13 @@ impl<N: Node> Op<N> {
 
     pub fn effect(&self) -> Effect {
         match self {
-            Op::Bits(_) | Op::Unary(..) | Op::Compare(..) | Op::Convert(..) | Op::Select(..) => Effect::Pure,
+            Op::Bits(_) | Op::Reserved(_) | Op::Unary(..) | Op::Compare(..) | Op::Convert(..) | Op::Select(..) => Effect::Pure,
             Op::Binary(op, ..) if !matches!(op, Binary::Div | Binary::DivU | Binary::Rem | Binary::RemU) => Effect::Pure,
             Op::Load(access, ..) if access.anywhere => Effect::Read,
             Op::Binary(..) | Op::Load(..) | Op::Param(_) | Op::Phi(_) => Effect::Fixed,
             Op::Overflowing(..) | Op::Check(..) => Effect::Guard,
             Op::Language(n) => n.effect(),
-            Op::Store(..) | Op::Call(..) | Op::Charge(_) | Op::Poll(_) | Op::Jump(_) | Op::Branch(..) | Op::Return(_) | Op::Deopt(_) => Effect::Write,
+            Op::Store(..) | Op::Call(..) | Op::Charge(_) | Op::Budget | Op::Poll(_) | Op::Jump(_) | Op::Branch(..) | Op::Return(_) | Op::Deopt(_) => Effect::Write,
         }
     }
 }

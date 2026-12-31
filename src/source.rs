@@ -2,7 +2,7 @@
 
 use crate::build::Here;
 use crate::graph::Language;
-use crate::op::{Rep, V};
+use crate::op::{Op, Rep, V};
 
 type Object<S> = <<S as Source>::Language as Language>::Object;
 
@@ -27,6 +27,8 @@ pub enum Flow<S> {
     Jump(u32),
     /// The first when the value is set, else the second.
     Branch(V, u32, u32),
+    /// By the last of these runs, which begin with one from 0 and go up, that starts at or below the `i32` (unsigned).
+    Switch(V, Vec<(u32, u32)>),
     Return(V),
     /// Goes on in this function, called with these arguments, and with the next instruction when it returns, its result in the register `ret`. Only after
     /// [`Here::may_inline`].
@@ -68,6 +70,33 @@ pub trait Source: Sized {
 
     /// Gives every register that is live where the code is entered its value.
     fn enter(&self, here: &mut Here<'_, Self>) -> Result<(), String>;
+
+    /// Whether the code is entered at `here.pc()`, when there are several places ([`Graph::build_from`](crate::Graph::build_from)).
+    fn is_entered(&self, here: &mut Here<'_, Self>) -> Result<V, String> {
+        Err(format!("nothing tells whether {} is entered", here.pc()))
+    }
+
+    /// What the instruction takes from the budget.
+    fn price(&self, _pc: u32) -> u32 {
+        0
+    }
+
+    /// What entering the function, a call that is gone into, and a jump to the same or an earlier instruction take besides.
+    fn toll(&self) -> u32 {
+        1
+    }
+
+    /// Asks whether to go on, where the toll is taken and before the instruction at `here.pc()`. A register it sets is one that is live there.
+    fn poll(&self, here: &mut Here<'_, Self>) -> Result<(), String> {
+        let state = here.state();
+        here.push(Op::Poll(state), Rep::None);
+        Ok(())
+    }
+
+    /// What the function returns when it stops for `why` ([`Here::stop_if`]). One such end serves several places, so it can read no register.
+    fn stop(&self, _: &mut Here<'_, Self>, why: u64) -> Result<V, String> {
+        Err(format!("nothing stops for {why}"))
+    }
 
     /// The same for a call in another function's graph.
     fn enter_inlined(&self, here: &mut Here<'_, Self>, args: &[V]) -> Result<(), String>;

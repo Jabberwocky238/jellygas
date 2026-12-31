@@ -86,7 +86,7 @@ impl<L: Language> Graph<L> {
         let inside: Vec<B> = order.blocks.iter().copied().filter(|&b| body[b as usize]).collect();
         let writes = inside.iter().flat_map(|&b| &self.blocks[b as usize].insts).any(|&v| {
             let op = &self.insts[v as usize].op;
-            op.effect() == Effect::Write && !op.is_terminator() && !matches!(op, Op::Charge(_) | Op::Poll(_))
+            op.effect() == Effect::Write && !op.is_terminator() && !matches!(op, Op::Charge(_) | Op::Budget | Op::Poll(_))
         });
         // What is in only some rounds stays: a guard must not fail for a round that would not have come to it
         let always: Vec<B> = inside.into_iter().filter(|&b| self.latches(order, &l).all(|p| order.dominates(b, p))).collect();

@@ -26,9 +26,11 @@ impl Bits {
 }
 
 /// Where blocks start, each after those that lead to it except around a loop.
-pub(crate) fn blocks(steps: &[Step], start: u32) -> Vec<u32> {
+pub(crate) fn blocks(steps: &[Step], entered: &[u32]) -> Vec<u32> {
     let mut starts = vec![false; steps.len()];
-    starts[start as usize] = true;
+    for &t in entered {
+        starts[t as usize] = true;
+    }
     for (pc, s) in steps.iter().enumerate() {
         s.targets.iter().for_each(|&t| starts[t as usize] = true);
         if !s.targets.is_empty() && s.next {
@@ -46,17 +48,21 @@ pub(crate) fn blocks(steps: &[Step], start: u32) -> Vec<u32> {
         }
     };
     let mut seen = vec![false; steps.len()];
-    seen[start as usize] = true;
     let mut order = Vec::new();
-    let mut open = vec![(start, successors(start as usize))];
-    while let Some((b, left)) = open.last_mut() {
-        if let Some(t) = left.pop() {
-            if !core::mem::replace(&mut seen[t as usize], true) {
-                open.push((t, successors(t as usize)));
+    for &start in entered {
+        if core::mem::replace(&mut seen[start as usize], true) {
+            continue;
+        }
+        let mut open = vec![(start, successors(start as usize))];
+        while let Some((b, left)) = open.last_mut() {
+            if let Some(t) = left.pop() {
+                if !core::mem::replace(&mut seen[t as usize], true) {
+                    open.push((t, successors(t as usize)));
+                }
+            } else {
+                order.push(*b);
+                open.pop();
             }
-        } else {
-            order.push(*b);
-            open.pop();
         }
     }
     order.reverse();

@@ -4,9 +4,9 @@ use mliruno::context::{At, Attr, AttrData, BlockId, Context, Op, RegionId, Stati
 use mliruno::format::Dialects;
 use mliruno::format::dialects::builtin::ModuleOp;
 use mliruno::format::dialects::llvm::{
-    AShrOp, AddOp, AndOp, BitcastOp, BrOp, CallOp, CondBrOp, ConstantOp, CountLeadingZerosOp, CountTrailingZerosOp, FAddOp, FCeilOp, FCmpOp, FCmpPredicate, FDivOp, FFloorOp, FMulOp, FPExtOp,
-    FPToSIOp, FPToUIOp, FPTruncOp, FSubOp, FTruncOp, GEPOp, ICmpOp, ICmpPredicate, IntToPtrOp, LLVMFuncOp, LShrOp, LlvmFunc, LlvmPtr, LoadOp, MaximumOp, MinimumOp, MulOp, OrOp, ReturnOp, RoundEvenOp,
-    SDivOp, SExtOp, SIToFPOp, SRemOp, SelectOp, ShlOp, SqrtOp, StoreOp, SubOp, TruncOp, UDivOp, UIToFPOp, URemOp, XOrOp, ZExtOp,
+    AShrOp, AddOp, AllocaOp, AndOp, BitcastOp, BrOp, CallOp, CondBrOp, ConstantOp, CountLeadingZerosOp, CountTrailingZerosOp, FAddOp, FCeilOp, FCmpOp, FCmpPredicate, FDivOp, FFloorOp, FMulOp,
+    FPExtOp, FPToSIOp, FPToUIOp, FPTruncOp, FSubOp, FTruncOp, GEPOp, ICmpOp, ICmpPredicate, IntToPtrOp, LLVMFuncOp, LShrOp, LlvmFunc, LlvmPtr, LoadOp, MaximumOp, MinimumOp, MulOp, OrOp, PtrToIntOp,
+    ReturnOp, RoundEvenOp, SDivOp, SExtOp, SIToFPOp, SRemOp, SelectOp, ShlOp, SqrtOp, StoreOp, SubOp, TruncOp, UDivOp, UIToFPOp, URemOp, XOrOp, ZExtOp,
 };
 
 /// A module that is being made, and the function that is.
@@ -138,6 +138,13 @@ impl<'c> Unit<'c> {
         let raw_constant_indices = self.array_attr(&[off.into()]);
         let elem_type = self.ctx.attr(AttrData::Type(Ty::I8));
         self.value(&GEPOp { base, raw_constant_indices, elem_type, res: self.pointer, ..Default::default() })
+    }
+
+    /// The address of `words` words on the stack.
+    pub(crate) fn stack(&mut self, words: u32) -> ValueId {
+        let (array_size, elem_type) = (self.int(Ty::I64, words.into()), self.ctx.attr(AttrData::Type(Ty::I64)));
+        let arg = self.value(&AllocaOp { array_size, elem_type, res: self.pointer, ..Default::default() });
+        self.value(&PtrToIntOp { arg, res: Ty::I64, ..Default::default() })
     }
 
     pub(crate) fn load(&mut self, addr: ValueId, res: Ty, volatile_: bool) -> ValueId {

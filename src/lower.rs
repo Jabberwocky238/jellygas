@@ -105,6 +105,8 @@ pub(crate) struct Lower<'g, 'c, L: Language> {
     params: Vec<ValueId>,
     /// The first parameter as a pointer.
     context: ValueId,
+    /// The address of what the function has on the stack.
+    stack: Option<ValueId>,
     values: Vec<Option<ValueId>>,
     /// The block each reached block of the graph starts as.
     blocks: Vec<Option<BlockId>>,
@@ -117,7 +119,8 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
     pub fn run(g: &'g Graph<L>, params: usize, host: &'g Host, mut out: Out<'c>) -> Lowering<(Out<'c>, Vec<Exit>)> {
         let params = out.function("f", params);
         let context = out.pointer(*params.first().ok_or("a function without a context")?);
-        let mut me = Self { g, host, out, params, context, values: vec![None; g.insts.len()], blocks: vec![None; g.blocks.len()], aside: Vec::new(), exits: Vec::new() };
+        let stack = (g.reserved > 0).then(|| out.stack(g.reserved));
+        let mut me = Self { g, host, out, params, context, stack, values: vec![None; g.insts.len()], blocks: vec![None; g.blocks.len()], aside: Vec::new(), exits: Vec::new() };
         let order = Order::new(g);
         for &b in &order.blocks[1..] {
             let block = me.out.block();
@@ -191,6 +194,8 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                 values.push((v, inst.rep, saved));
             }
             self.exits[i].0.values = values;
+            let owed = self.g.state(self.exits[i].0.state).owed;
+            self.charge(owed)?;
             let id = self.int(Rep::I64, self.host.first + i as u64);
             self.set_field(offset_of!(Context, exit), id)?;
             self.out.br(leave, Vec::new());
@@ -416,10 +421,14 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                 self.bits(x, Rep::I64, rep)?
             }
             Op::Charge(n) => {
-                let (left, n) = (self.field(offset_of!(Context, budget), false)?, self.int(Rep::I64, u64::from(*n)));
-                let left = self.out.sub(left, n);
-                self.set_field(offset_of!(Context, budget), left)?;
+                self.charge(*n)?;
                 return Ok(None);
+            }
+            Op::Budget => self.field(offset_of!(Context, budget), true)?,
+            Op::Reserved(i) => {
+                let at = self.stack.filter(|_| *i < g.reserved).ok_or_else(|| format!("word {i} is not reserved"))?;
+                let i = self.int(Rep::I64, u64::from(*i) * 8);
+                self.out.add(at, i)
             }
             Op::Poll(fs) => {
                 self.poll(*fs, v, laid)?;
@@ -448,6 +457,15 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                 return Ok(None);
             }
         }))
+    }
+
+    fn charge(&mut self, n: u32) -> Lowering<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (left, n) = (self.field(offset_of!(Context, budget), false)?, self.int(Rep::I64, u64::from(n)));
+        let left = self.out.sub(left, n);
+        self.set_field(offset_of!(Context, budget), left)
     }
 
     fn poll(&mut self, fs: Fs, v: V, laid: &mut Vec<BlockId>) -> Lowering<()> {

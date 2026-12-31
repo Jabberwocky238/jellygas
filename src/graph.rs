@@ -71,11 +71,13 @@ pub struct FrameState<L: Language> {
     pub writes: Vec<(V, i32, Slot)>,
     /// The register of the innermost frame that the result of the call it is after goes to: compiled code has it from nobody but the runtime.
     pub awaits: Option<u32>,
+    /// The price of what ran and is not charged yet: compiled code charges it when it leaves here.
+    pub owed: u32,
 }
 
 impl<L: Language> Default for FrameState<L> {
     fn default() -> Self {
-        Self { frames: Vec::new(), objects: Vec::new(), writes: Vec::new(), awaits: None }
+        Self { frames: Vec::new(), objects: Vec::new(), writes: Vec::new(), awaits: None, owed: 0 }
     }
 }
 
@@ -126,12 +128,14 @@ pub struct Graph<L: Language> {
     pub(crate) loops: Vec<Loop>,
     pub(crate) hoisted: Vec<(V, Fs)>,
     assumed: Vec<L::Assumption>,
+    /// The words the function has on the stack.
+    pub(crate) reserved: u32,
 }
 
 impl<L: Language> Default for Graph<L> {
     /// Only the entry block, 0.
     fn default() -> Self {
-        Self { insts: Vec::new(), blocks: vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new(), assumed: Vec::new() }
+        Self { insts: Vec::new(), blocks: vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new(), assumed: Vec::new(), reserved: 0 }
     }
 }
 
@@ -210,6 +214,11 @@ impl<L: Language> Graph<L> {
     /// The guards that were moved out of loops, with the state each had there: one that fails says something about that place.
     pub fn hoisted(&self) -> &[(V, Fs)] {
         &self.hoisted
+    }
+
+    /// Has the function have at least so many words on the stack, for `Op::Reserved`. Nobody clears them.
+    pub fn reserve(&mut self, words: u32) {
+        self.reserved = self.reserved.max(words);
     }
 
     /// The code is right only as long as this holds.

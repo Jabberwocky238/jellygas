@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::flow::{self, Bits};
 use crate::frame::Frame;
 use crate::graph::{FrameState, Graph, Language, Loop, Object, Slot};
-use crate::op::{self, B, Fs, Op, Rep, V};
+use crate::op::{self, B, Compare, Fs, Op, Rep, V};
 use crate::source::{Fact, Flow, Source, Step};
 
 type Func<S> = <<S as Source>::Language as Language>::Func;
@@ -146,6 +146,8 @@ impl<S: Source> Known<S> {
 struct Place<S: Source> {
     at: B,
     known: Known<S>,
+    /// The price of what ran and is not charged yet.
+    owed: u32,
 }
 
 /// A loop's head, whose phis wait for the ways back to it.
@@ -195,7 +197,7 @@ struct Act<S: Source> {
 
 impl<S: Source> Act<S> {
     /// `stops`: the instructions nothing goes on after.
-    fn new(s: &S, id: u32, start: u32, stops: &BTreeSet<(u32, u32)>) -> Self {
+    fn new(s: &S, id: u32, entered: &[u32], stops: &BTreeSet<(u32, u32)>) -> Self {
         let mut steps: Vec<Step> = (0..op::index(s.instructions())).map(|pc| s.step(pc)).collect();
         // The interpreter does go on after them: what it reads there is live before
         let live = flow::live(&steps, s.registers());
@@ -204,7 +206,7 @@ impl<S: Source> Act<S> {
             step.targets.clear();
             step.next = false;
         }
-        let order = flow::blocks(&steps, start);
+        let order = flow::blocks(&steps, entered);
         Self {
             id,
             level: 0,
@@ -266,7 +268,7 @@ impl<S: Source> Act<S> {
         }
         frames.reverse();
         let writes = known.writes.iter().map(|w| (w.address, w.offset, slot(Some(w.value)))).collect();
-        FrameState { frames, objects, writes, awaits: None }
+        FrameState { frames, objects, writes, awaits: None, owed: 0 }
     }
 
     /// The value, or the object of the state it is; `made` are those that are in `objects` already.
@@ -291,6 +293,8 @@ struct Walk<L: Language> {
     careful: bool,
     /// The instructions of all calls gone into.
     inlined: usize,
+    /// The ends of `Here::stop_if`, by why and what they charge.
+    ends: BTreeMap<(u64, u32), B>,
 }
 
 /// What one round of building finds that the next has to know from the start.
@@ -317,6 +321,10 @@ pub struct Here<'b, S: Source> {
     pc: u32,
     /// The objects that were made, by what stood for them.
     made: Vec<(V, V)>,
+    /// What ran and is not charged yet; besides, the price of this instruction, and of what is left of its block with it.
+    owed: u32,
+    price: u32,
+    rest: u32,
 }
 
 impl<S: Source> Here<'_, S> {
@@ -353,12 +361,12 @@ impl<S: Source> Here<'_, S> {
 
     /// The frames before this instruction, to do it again.
     pub fn state(&mut self) -> Fs {
-        self.walk.state(self.act, self.pc, &self.known)
+        self.walk.state(self.act, self.pc, &self.known, self.owed)
     }
 
     /// The frames after this instruction, when it has set its registers, to go on with the next one.
     pub fn state_after(&mut self) -> Fs {
-        self.walk.state(self.act, self.pc + 1, &self.known)
+        self.walk.state(self.act, self.pc + 1, &self.known, self.owed + self.price)
     }
 
     /// The frames after a call that sets the register `ret`, before it is set: they wait for the result, or have what is read where something thrown is
@@ -367,7 +375,7 @@ impl<S: Source> Here<'_, S> {
         let (act, pc) = (self.act, self.pc);
         let after = &act.live[pc as usize + 1];
         let state = act.state(pc + 1, &self.known, |r| r != ret && after.has(r) || act.caught(pc, r));
-        self.walk.g.add_state(FrameState { awaits: Some(op::index(ret)), ..state })
+        self.walk.g.add_state(FrameState { awaits: Some(op::index(ret)), owed: self.owed + self.price, ..state })
     }
 
     /// The code is right only as long as this holds.
@@ -385,6 +393,88 @@ impl<S: Source> Here<'_, S> {
             caller = &c.next;
         }
         self.act.level < INLINE_DEPTH && n <= INLINE_SIZE && self.walk.inlined + n <= INLINE_TOTAL && same < 2
+    }
+
+    /// Has the function have at least so many words on the stack, for `Op::Reserved`.
+    pub fn reserve(&mut self, words: u32) {
+        self.walk.g.reserve(words);
+    }
+
+    // ---- ways within an instruction ----
+
+    /// Ends the block: goes on here when `c` is set, and else, which seldom happens, in the block it gives.
+    fn fork(&mut self, c: V) -> B {
+        let (on, off) = (self.walk.g.add_block(), self.walk.g.add_block());
+        self.walk.g.block_mut(off).cold = true;
+        self.walk.g.push(self.at, Op::Branch(c, on, off), Rep::None);
+        self.at = on;
+        off
+    }
+
+    /// Does `f` first unless `c` is set, which it mostly is.
+    pub fn unless(&mut self, c: V, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.either(c, |_| Ok(()), f)
+    }
+
+    /// Does the first when `c` is set and else the second, which seldom happens. The registers they leave meet after that.
+    pub fn either(&mut self, c: V, often: impl FnOnce(&mut Self) -> Result<(), String>, seldom: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        if !(self.known.objects.is_empty() && self.known.writes.is_empty()) {
+            return Err(format!("something is put off at {}, and two ways do not part around that", self.pc));
+        }
+        let known = self.known.clone();
+        let off = self.fork(c);
+        often(self)?;
+        let (on, known) = (core::mem::replace(&mut self.at, off), core::mem::replace(&mut self.known, known));
+        seldom(self)?;
+        let ways = vec![Place { at: on, known, owed: self.owed }, Place { at: self.at, known: core::mem::take(&mut self.known), owed: self.owed }];
+        let place = self.walk.meet(self.source, self.act, self.pc, ways, &[])?;
+        (self.at, self.known) = (place.at, place.known);
+        Ok(())
+    }
+
+    /// Has the function return what `f` gives unless `c` is set, which it mostly is.
+    pub fn return_unless(&mut self, c: V, f: impl FnOnce(&mut Self) -> Result<V, String>) -> Result<(), String> {
+        let (known, made) = (self.known.clone(), self.made.clone());
+        let off = self.fork(c);
+        let on = core::mem::replace(&mut self.at, off);
+        let v = f(self)?;
+        self.walk.pay(self.at, self.owed + self.price);
+        self.push(Op::Return(v), Rep::None);
+        (self.at, self.known, self.made) = (on, known, made);
+        Ok(())
+    }
+
+    /// Ends the function for `why` ([`Source::stop`]) when `c` is set, which seldom happens. What the block it is in costs is charged as if all of it
+    /// ran, so that it can share the end.
+    pub fn stop_if(&mut self, c: V, why: u64) -> Result<(), String> {
+        let end = self.end(why)?;
+        let on = self.walk.g.add_block();
+        self.push(Op::Branch(c, end, on), Rep::None);
+        self.at = on;
+        Ok(())
+    }
+
+    /// The same whatever happens: `Flow::End` comes next.
+    pub fn stop(&mut self, why: u64) -> Result<(), String> {
+        let end = self.end(why)?;
+        self.push(Op::Jump(end), Rep::None);
+        Ok(())
+    }
+
+    fn end(&mut self, why: u64) -> Result<B, String> {
+        let owed = self.owed + self.rest;
+        if let Some(&b) = self.walk.ends.get(&(why, owed)) {
+            return Ok(b);
+        }
+        let b = self.walk.g.add_block();
+        self.walk.g.block_mut(b).cold = true;
+        let mut place = Place { at: b, known: Known { registers: vec![None; self.known.registers.len()], ..Known::default() }, owed };
+        let source = self.source;
+        let v = self.walk.here(source, self.act, self.pc, &mut place, |h| source.stop(h, why))?;
+        self.walk.pay(place.at, owed);
+        self.walk.g.push(place.at, Op::Return(v), Rep::None);
+        self.walk.ends.insert((why, owed), b);
+        Ok(b)
     }
 
     // ---- objects and stores that may never be ----
@@ -481,15 +571,20 @@ impl<L: Language> Graph<L> {
 
     /// The graph of `s`, entered at instruction `start`: 0, or the head of a loop that runs in the interpreter already.
     ///
-    /// Entering it or a function it calls, and every jump to the same or an earlier instruction, takes 1 from the budget and polls, with the frames of where
-    /// it goes. An interpreter that does the same can stand in at any time.
+    /// Entering it or a function it calls, and every jump to the same or an earlier instruction, takes a toll from the budget and polls, with the frames of
+    /// where it goes. An interpreter that does the same can stand in at any time.
     pub fn build<S: Source<Language = L>>(s: &S, start: u32) -> Result<Self, String> {
+        Self::build_from(s, &[start])
+    }
+
+    /// The graph of `s` that is entered at any of these instructions: at the first that [`is_entered`](Source::is_entered), or else the last.
+    pub fn build_from<S: Source<Language = L>>(s: &S, starts: &[u32]) -> Result<Self, String> {
         let mut found = Found::default();
         for round in 0..Self::ROUNDS {
-            let mut walk = Walk { g: Self::default(), found, again: false, careful: round >= Self::CAREFUL, inlined: 0 };
-            let act = Act::new(s, 0, start, &walk.found.stops);
+            let mut walk = Walk { g: Self::default(), found, again: false, careful: round >= Self::CAREFUL, inlined: 0, ends: BTreeMap::new() };
+            let act = Act::new(s, 0, starts, &walk.found.stops);
             let known = Known { registers: vec![None; s.registers()], ..Known::default() };
-            walk.run(s, act, start, Place { at: Self::ENTRY, known }, |here| s.enter(here))?;
+            walk.run(s, act, starts, Place { at: Self::ENTRY, known, owed: 0 }, |here| s.enter(here))?;
             if !walk.again {
                 walk.g.thread();
                 return Ok(walk.g);
@@ -530,14 +625,19 @@ impl<L: Language> Walk<L> {
         &mut self,
         s: &S,
         mut act: Act<S>,
-        start: u32,
+        starts: &[u32],
         mut place: Place<S>,
-        enter: impl FnOnce(&mut Here<'_, S>) -> Result<(), String>,
+        enter: impl Fn(&mut Here<'_, S>) -> Result<(), String>,
     ) -> Result<Vec<(Place<S>, V)>, String> {
-        self.here(s, &act, start, &mut place, enter)?;
-        act.settle(start, &mut place.known);
-        self.charge(&act, start, &place);
-        act.edges.entry(start).or_default().push(place);
+        let (&last, others) = starts.split_last().ok_or("a function that is entered nowhere")?;
+        for &start in others {
+            let c = self.here(s, &act, start, &mut place, |h| s.is_entered(h))?;
+            let (yes, no) = (self.g.add_block(), self.g.add_block());
+            self.g.push(place.at, Op::Branch(c, yes, no), Rep::None);
+            self.start(s, &mut act, start, Place { at: yes, known: place.known.clone(), owed: place.owed }, &enter)?;
+            place.at = no;
+        }
+        self.start(s, &mut act, last, place, &enter)?;
         let heads = act.loops();
         for b in core::mem::take(&mut act.order) {
             let Some(edges) = act.edges.remove(&b) else { continue };
@@ -549,11 +649,24 @@ impl<L: Language> Walk<L> {
         Ok(act.returns)
     }
 
-    /// Has `f` push instructions at `place`.
+    fn start<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, at: u32, mut place: Place<S>, enter: impl Fn(&mut Here<'_, S>) -> Result<(), String>) -> Result<(), String> {
+        self.here(s, act, at, &mut place, enter)?;
+        act.settle(at, &mut place.known);
+        self.take_toll(s, act, at, &mut place)?;
+        act.edges.entry(at).or_default().push(place);
+        Ok(())
+    }
+
+    /// Has `f` push instructions at `place`, between two of the bytecode.
     fn here<S: Source<Language = L>, T>(&mut self, s: &S, act: &Act<S>, pc: u32, place: &mut Place<S>, f: impl FnOnce(&mut Here<'_, S>) -> T) -> T {
-        let mut here = Here { source: s, walk: self, act, known: core::mem::take(&mut place.known), at: place.at, pc, made: Vec::new() };
+        self.within(s, act, pc, place, (0, 0), f)
+    }
+
+    /// The same as the instruction at `pc`, of this price; the other is that of the rest of its block.
+    fn within<S: Source<Language = L>, T>(&mut self, s: &S, act: &Act<S>, pc: u32, place: &mut Place<S>, (price, rest): (u32, u32), f: impl FnOnce(&mut Here<'_, S>) -> T) -> T {
+        let mut here = Here { source: s, walk: self, act, known: core::mem::take(&mut place.known), at: place.at, pc, made: Vec::new(), owed: place.owed, price, rest };
         let x = f(&mut here);
-        place.known = here.known;
+        (place.at, place.known) = (here.at, here.known);
         x
     }
 
@@ -562,9 +675,9 @@ impl<L: Language> Walk<L> {
         self.here(s, act, pc, place, |h| h.flush())
     }
 
-    fn state<S: Source<Language = L>>(&mut self, act: &Act<S>, pc: u32, known: &Known<S>) -> Fs {
+    fn state<S: Source<Language = L>>(&mut self, act: &Act<S>, pc: u32, known: &Known<S>, owed: u32) -> Fs {
         let state = act.state(pc, known, |r| act.live[pc as usize].has(r));
-        self.g.add_state(state)
+        self.g.add_state(FrameState { owed, ..state })
     }
 
     /// Whether there is a type for both. One address can seem to be of two records where not both ways can be gone.
@@ -572,23 +685,48 @@ impl<L: Language> Walk<L> {
         s.join(self.g.inst(a).rep, self.g.inst(b).rep).is_some()
     }
 
-    fn charge<S: Source<Language = L>>(&mut self, act: &Act<S>, to: u32, place: &Place<S>) {
-        let fs = self.state(act, to, &place.known);
-        self.g.push(place.at, Op::Charge(1), Rep::None);
-        self.g.push(place.at, Op::Poll(fs), Rep::None);
+    fn pay(&mut self, at: B, owed: u32) {
+        if owed > 0 {
+            self.g.push(at, Op::Charge(owed), Rep::None);
+        }
+    }
+
+    /// Charges what `place` owes, but for `keep`.
+    fn settle<S: Source<Language = L>>(&mut self, place: &mut Place<S>, keep: u32) {
+        self.pay(place.at, place.owed - keep);
+        place.owed = keep;
+    }
+
+    fn take_toll<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, place: &mut Place<S>) -> Result<(), String> {
+        place.owed += s.toll();
+        self.settle(place, 0);
+        self.here(s, act, to, place, |h| s.poll(h))
     }
 
     /// The instructions of the block that starts at `b`.
     fn block<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, b: u32, mut place: Place<S>) -> Result<(), String> {
         let mut pc = b;
+        let goes_on = |act: &Act<S>, pc: u32| {
+            let step = &act.steps[pc as usize];
+            step.next && step.targets.is_empty() && !act.rank.contains_key(&(pc + 1))
+        };
+        let mut end = b;
+        while goes_on(act, end) {
+            end += 1;
+        }
+        let mut rest: u32 = (b..=end).map(|pc| s.price(pc)).sum();
         loop {
             if self.found.stops.contains(&(act.id, pc)) {
                 // The order of the blocks is of code that ends here, so it does, whatever is known of its values in this round
-                let fs = self.state(act, pc, &place.known);
+                let fs = self.state(act, pc, &place.known, place.owed);
                 self.g.push(place.at, Op::Deopt(fs), Rep::None);
                 return Ok(());
             }
-            match self.here(s, act, pc, &mut place, |h| s.translate(h))? {
+            let price = s.price(pc);
+            let flow = self.within(s, act, pc, &mut place, (price, rest), |h| s.translate(h))?;
+            place.owed += price;
+            rest = rest.saturating_sub(price);
+            match flow {
                 Flow::Next => {}
                 Flow::Inline { callee, args, ret } => {
                     let Some(on) = self.inline(s, act, pc, place, &callee, &args, ret)? else {
@@ -602,14 +740,26 @@ impl<L: Language> Walk<L> {
                 Flow::Branch(c, x, y) => {
                     let (yes, no) = (self.g.add_block(), self.g.add_block());
                     self.g.push(place.at, Op::Branch(c, yes, no), Rep::None);
-                    self.go(s, act, pc, x, Place { at: yes, known: place.known.clone() })?;
-                    return self.go(s, act, pc, y, Place { at: no, known: place.known });
+                    self.go(s, act, pc, x, Place { at: yes, known: place.known.clone(), owed: place.owed })?;
+                    return self.go(s, act, pc, y, Place { at: no, ..place });
+                }
+                Flow::Switch(x, runs) => {
+                    let mut leaves: BTreeMap<u32, B> = BTreeMap::new();
+                    for &(_, t) in &runs {
+                        leaves.entry(t).or_insert_with(|| self.g.add_block());
+                    }
+                    self.search(place.at, x, &runs, &leaves)?;
+                    for (t, at) in leaves {
+                        self.go(s, act, pc, t, Place { at, known: place.known.clone(), owed: place.owed })?;
+                    }
+                    return Ok(());
                 }
                 Flow::Return(v) => {
                     if act.caller.is_some() {
                         act.returns.push((place, v));
                     } else {
                         let v = self.here(s, act, pc, &mut place, |h| h.flush().and_then(|()| h.real(v)))?;
+                        self.settle(&mut place, 0);
                         self.g.push(place.at, Op::Return(v), Rep::None);
                     }
                     return Ok(());
@@ -625,6 +775,22 @@ impl<L: Language> Walk<L> {
             pc += 1;
             act.settle(pc, &mut place.known);
         }
+    }
+
+    /// Goes from `at` to the leaf of the run that `x` is in, which it finds by halves.
+    fn search(&mut self, at: B, x: V, runs: &[(u32, u32)], leaves: &BTreeMap<u32, B>) -> Result<(), String> {
+        let (low, high) = runs.split_at(runs.len() / 2);
+        let Some(&(from, to)) = high.first() else { return Err("a switch without a run".into()) };
+        if low.is_empty() {
+            self.g.push(at, Op::Jump(leaves[&to]), Rep::None);
+            return Ok(());
+        }
+        let k = self.g.push(at, Op::Bits(from.into()), Rep::I32);
+        let below = self.g.push(at, Op::Compare(Compare::LtU, x, k), Rep::Bool);
+        let (yes, no) = (self.g.add_block(), self.g.add_block());
+        self.g.push(at, Op::Branch(below, yes, no), Rep::None);
+        self.search(yes, x, low, leaves)?;
+        self.search(no, x, high, leaves)
     }
 
     fn stop<S: Source<Language = L>>(&mut self, act: &Act<S>, pc: u32) {
@@ -646,9 +812,9 @@ impl<L: Language> Walk<L> {
         self.inlined += callee.instructions();
         let base = known.registers.len();
         let caller = Caller { func: act.func.clone(), pc: pc + 1, ret: act.ret, registers: act.base..base, next: act.caller.clone() };
-        let inner = Act { level: act.level + 1, ret: Some(op::index(ret)), caller: Some(Rc::new(caller)), base, ..Act::new(callee, id, 0, &self.found.stops) };
+        let inner = Act { level: act.level + 1, ret: Some(op::index(ret)), caller: Some(Rc::new(caller)), base, ..Act::new(callee, id, &[0], &self.found.stops) };
         known.registers.resize(base + callee.registers(), None);
-        let returns = self.run(callee, inner, 0, place, |here| callee.enter_inlined(here, args))?;
+        let returns = self.run(callee, inner, &[0], place, |here| callee.enter_inlined(here, args))?;
         let back = |(mut way, v): (Place<S>, V)| {
             way.known.registers.truncate(base);
             way.known.registers[act.base + ret] = Some(v);
@@ -663,13 +829,14 @@ impl<L: Language> Walk<L> {
     fn go<S: Source<Language = L>>(&mut self, s: &S, act: &mut Act<S>, pc: u32, to: u32, mut way: Place<S>) -> Result<(), String> {
         act.settle(to, &mut way.known);
         if to <= pc {
-            self.charge(act, to, &way);
+            self.take_toll(s, act, to, &mut way)?;
         }
         let Some(head) = act.heads.get(&to) else {
             act.edges.entry(to).or_default().push(way);
             return Ok(());
         };
         // Back to a loop's head
+        self.settle(&mut way, 0);
         let Some(objects) = self.carry(s, act, to, head, &mut way)? else {
             self.found.real.insert((act.id, to));
             // The spots after the registers are others now
@@ -768,8 +935,10 @@ impl<L: Language> Walk<L> {
         if !head {
             return Ok(met);
         }
-        let Place { at: before, mut known } = met;
-        let state = self.state(act, to, &known);
+        let mut met = met;
+        self.settle(&mut met, 0);
+        let Place { at: before, mut known, .. } = met;
+        let state = self.state(act, to, &known, 0);
         let block = self.g.add_block();
         self.g.push(before, Op::Jump(block), Rep::None);
         let mut phis = Vec::new();
@@ -783,7 +952,7 @@ impl<L: Language> Walk<L> {
         known.facts.retain(Fact::lasts);
         self.g.add_loop(Loop { header: block, preheader: before, state });
         act.heads.insert(to, Head { block, known: known.clone(), phis });
-        Ok(Place { at: block, known })
+        Ok(Place { at: block, known, owed: 0 })
     }
 
     /// One block where these ways meet; each has a value for every register that is read there. One of `wider` is of the type there at least.
@@ -810,12 +979,16 @@ impl<L: Language> Walk<L> {
             }
         }
         if let [_] = edges[..] {
-            let at = edges.remove(0).at;
+            let Place { at, owed, .. } = edges.remove(0);
             for (spot, _, inputs) in phis {
                 known.put(spot, inputs[0]);
             }
             // Where only one way leads, no new block is needed
-            return Ok(Place { at, known });
+            return Ok(Place { at, known, owed });
+        }
+        let owed = edges.iter().map(|e| e.owed).min().unwrap_or(0);
+        for e in &mut edges {
+            self.settle(e, owed);
         }
         let block = self.g.add_block();
         for e in &edges {
@@ -825,7 +998,7 @@ impl<L: Language> Walk<L> {
             let phi = self.g.push_phi(block, inputs, rep);
             known.put(spot, phi);
         }
-        Ok(Place { at: block, known })
+        Ok(Place { at: block, known, owed })
     }
 
     /// Has the ways that meet agree on what is not made and what is put off: every spot has the same object on all of them, or a real value.
