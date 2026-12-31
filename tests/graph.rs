@@ -51,8 +51,8 @@ impl Language for Toy {
     type Assumption = ();
 }
 
-const WORD: Access = Access { bytes: 8, signed: false, anywhere: false };
-const FIELD: Access = Access { bytes: 8, signed: false, anywhere: true };
+const WORD: Access = Access { bytes: 8, signed: false, anywhere: false, lasting: false };
+const FIELD: Access = Access { bytes: 8, signed: false, anywhere: true, lasting: false };
 
 fn state(g: &mut Graph<Toy>, pc: u32, slots: &[V]) -> Fs {
     let slots = slots.iter().map(|&v| Slot::Value(v)).collect();

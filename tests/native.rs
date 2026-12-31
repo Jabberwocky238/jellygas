@@ -1,6 +1,6 @@
 //! Graphs as machine code: what runs does what the graph says, and what does not hold goes back with the right values.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, clippy::float_cmp, reason = "bits at every type are what is tested")]
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::cast_sign_loss, clippy::float_cmp, reason = "bits at every type are what is tested")]
 
 use core::cell::RefCell;
 
@@ -15,6 +15,8 @@ struct Toy;
 #[derive(Clone, Debug)]
 enum ToyNode {
     Untag(V, Fs),
+    /// Twice a word; the runtime can tell it from the word.
+    Twice(V),
     /// The sum of two tagged words by a function of the runtime, unless both are integers.
     Sum(V, V, Fs),
 }
@@ -22,7 +24,7 @@ enum ToyNode {
 impl Node for ToyNode {
     fn operands(&self, f: &mut dyn FnMut(V)) {
         match self {
-            ToyNode::Untag(a, _) => f(*a),
+            ToyNode::Untag(a, _) | ToyNode::Twice(a) => f(*a),
             ToyNode::Sum(a, b, _) => {
                 f(*a);
                 f(*b);
@@ -32,7 +34,7 @@ impl Node for ToyNode {
 
     fn operands_mut(&mut self, f: &mut dyn FnMut(&mut V)) {
         match self {
-            ToyNode::Untag(a, _) => f(a),
+            ToyNode::Untag(a, _) | ToyNode::Twice(a) => f(a),
             ToyNode::Sum(a, b, _) => {
                 f(a);
                 f(b);
@@ -41,12 +43,15 @@ impl Node for ToyNode {
     }
 
     fn frame_state(&self) -> Option<Fs> {
-        let (ToyNode::Untag(_, fs) | ToyNode::Sum(.., fs)) = self;
-        Some(*fs)
+        if let ToyNode::Untag(_, fs) | ToyNode::Sum(.., fs) = self { Some(*fs) } else { None }
     }
 
     fn effect(&self) -> Effect {
-        Effect::Write
+        if let ToyNode::Twice(_) = self { Effect::Pure } else { Effect::Write }
+    }
+
+    fn saved(&self) -> Option<V> {
+        if let ToyNode::Twice(a) = self { Some(*a) } else { None }
     }
 }
 
@@ -91,7 +96,7 @@ struct Code {
 
 impl Code {
     fn host() -> Host {
-        Host { resume: resume as *const () as usize, poll: poll as *const () as usize, first: FIRST }
+        Host { resume: resume as *const () as usize, poll: poll as *const () as usize, first: FIRST, values: <Context>::AT }
     }
 
     fn new(g: &G) -> Self {
@@ -451,7 +456,7 @@ fn memory_of_every_width() {
     let at = cells.as_mut_ptr() as u64;
     for (bytes, rep) in [(1, Rep::I32), (2, Rep::I32), (4, Rep::I32), (1, Rep::I64), (2, Rep::I64), (4, Rep::I64), (8, Rep::I64), (4, Rep::F32), (8, Rep::F64), (8, Rep::Word), (1, Rep::Bool)] {
         for signed in [false, true] {
-            let access = Access { bytes, signed, anywhere: false };
+            let access = Access { bytes, signed, anywhere: false, lasting: false };
             let mut g = G::default();
             let (p, x) = (g.push(0, Op::Param(1), Rep::I64), g.push(0, Op::Param(2), rep));
             g.push(0, Op::Store(access, p, 8, x), Rep::None);
@@ -554,6 +559,7 @@ fn expand_toy(g: &mut G) {
         c.push(Op::Convert(Convert::Bits, low), Rep::Bool)
     };
     g.expand(|n, c| match *n {
+        ToyNode::Twice(_) => unreachable!("another test has it"),
         ToyNode::Untag(w, fs) => {
             let ok = is_int(c, w);
             c.push(Op::Check(ok, true, fs), Rep::None);
@@ -767,6 +773,71 @@ fn what_only_exits_read_is_right_in_all_of_them() {
     assert_eq!(code.run(3, 4), 7);
     assert_eq!((code.run(0, 4), words(&code)), (RESUMED, vec![0, 2]));
     assert_eq!((code.run(3, 0), words(&code)), (RESUMED, vec![3, 8, 4, 3]));
+}
+
+/// Leaves with a word that is doubled twice, and gives that or the word; what the exit saves for it.
+fn saved(gives_it: bool) -> Option<(u64, Rep)> {
+    let mut g = G::default();
+    let a = g.push(0, Op::Param(1), Rep::Word);
+    let twice = g.push(0, Op::Language(ToyNode::Twice(a)), Rep::I64);
+    let four = g.push(0, Op::Language(ToyNode::Twice(twice)), Rep::I64);
+    let zero = g.push(0, Op::Bits(0), Rep::Word);
+    let c = g.push(0, Op::Compare(Compare::Ne, a, zero), Rep::Bool);
+    let fs = state(&mut g, &[four]);
+    g.push(0, Op::Check(c, false, fs), Rep::None);
+    g.push(0, Op::Return(if gives_it { four } else { a }), Rep::None);
+    g.expand(|n, c| {
+        let ToyNode::Twice(x) = *n else { return None };
+        let (x, one) = (c.push(Op::Convert(Convert::Bits, x), Rep::I64), c.push(Op::Bits(1), Rep::I64));
+        Some(c.push(Op::Binary(Binary::Shl, x, one), Rep::I64))
+    });
+    let mut code = Code::new(&g);
+    assert_eq!(code.run(0, 0), 0);
+    assert_eq!(code.run(21, 0), RESUMED);
+    code.left(&g).1[0]
+}
+
+#[test]
+fn an_exit_saves_what_stands_for_a_value_only_when_nothing_else_reads_that() {
+    assert_eq!(saved(false), Some((21, Rep::Word)));
+    assert_eq!(saved(true), Some((84, Rep::I64)));
+}
+
+#[test]
+fn the_runtimes_own_fields_come_before_the_values_and_code_has_an_address_of_its_own() {
+    const OWN: i32 = core::mem::offset_of!(Context<[u64; 3]>, own) as i32;
+    let access = Access { anywhere: true, lasting: true, ..Access::WORD };
+    assert_eq!(Op::<ToyNode>::Load(access, 0, OWN).effect(), Effect::Pure);
+    assert_eq!(Op::<ToyNode>::Load(Access { lasting: false, ..access }, 0, OWN).effect(), Effect::Read);
+    assert_eq!(Op::<ToyNode>::Load(Access { anywhere: false, ..access }, 0, OWN).effect(), Effect::Fixed);
+    let made = |first: u64, at: i32| {
+        let mut g = G::default();
+        let (cx, a) = (g.push(0, Op::Param(0), Rep::I64), g.push(0, Op::Param(1), Rep::I64));
+        let own = g.push(0, Op::Load(access, cx, OWN + 8 * at), Rep::I64);
+        let c = g.push(0, Op::Compare(Compare::Eq, a, own), Rep::Bool);
+        let fs = state(&mut g, &[own, a]);
+        g.push(0, Op::Check(c, true, fs), Rep::None);
+        g.push(0, Op::Return(own), Rep::None);
+        (Isa::default().backend().compile(&g, "f", 3, &Host { first, values: Context::<[u64; 3]>::AT, ..Code::host() }).expect("code"), own, a)
+    };
+    let mut cx = Box::new(Context::with(0, [5, 6, 7u64]));
+    let mut run = |at: *const u8, a: u64| {
+        let f: extern "C" fn(*mut Context<[u64; 3]>, u64, u64) -> u64 = unsafe { core::mem::transmute(at) };
+        let given = f(&raw mut *cx, a, 0);
+        (given, cx.exit, cx.own)
+    };
+    let mut code = Installed::new().expect("a code cache");
+    let (first, own, a) = made(0, 0);
+    let entry = code.install(first).expect("memory");
+    let start = code.start(0).expect("it has an exit");
+    assert_ne!(start, entry);
+    assert_eq!((run(entry, 5).0, run(start, 5).0), (5, 5));
+    code.install(made(1, 2).0).expect("memory");
+    assert_eq!((run(entry, 7).0, run(start, 5).0), (7, 5), "only the entry leads to the newer");
+    assert_eq!(run(start, 9), (RESUMED, 0, [5, 6, 7]), "an exit writes none of them");
+    let left = code.left(&cx).expect("an exit");
+    assert_eq!((left.word(&cx, own), left.word(&cx, a)), (Some((5, Rep::I64)), Some((9, Rep::I64))));
+    assert!(code.start(2).is_none(), "there is no such code");
 }
 
 #[test]

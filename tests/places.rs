@@ -68,6 +68,8 @@ impl Fact for Checked {
 struct Toy {
     code: Vec<I>,
     peels: bool,
+    /// Whether it asks to go on where its toll is taken.
+    asks: bool,
 }
 
 type At<'h> = Here<'h, Toy>;
@@ -103,6 +105,22 @@ impl Source for Toy {
 
     fn peels(&self) -> bool {
         self.peels
+    }
+
+    fn price(&self, _: u32) -> u32 {
+        1
+    }
+
+    fn toll(&self) -> u32 {
+        5
+    }
+
+    fn poll(&self, h: &mut At<'_>) -> Result<(), String> {
+        if self.asks {
+            let fs = h.state();
+            h.push(Op::Poll(fs), Rep::None);
+        }
+        Ok(())
     }
 
     fn inlining(&self) -> Inlining {
@@ -222,7 +240,7 @@ impl Source for Toy {
 }
 
 fn build(code: Vec<I>, at: u32, peels: bool) -> Graph<Cells> {
-    let mut g = Graph::build(&Toy { code, peels }, at).expect("a graph");
+    let mut g = Graph::build(&Toy { code, peels, asks: true }, at).expect("a graph");
     g.verify().unwrap_or_else(|e| panic!("{e:?}\n{}", g.dump()));
     g.optimize();
     g.verify().unwrap_or_else(|e| panic!("{e:?}\n{}", g.dump()));
@@ -232,6 +250,18 @@ fn build(code: Vec<I>, at: u32, peels: bool) -> Graph<Cells> {
 /// How many of the graph's instructions `f` says yes to.
 fn count(g: &Graph<Cells>, f: impl Fn(&Op<Check>, Rep) -> bool) -> usize {
     g.blocks().flat_map(|(_, b)| b.insts()).filter(|&&v| f(&g.inst(v).op, g.inst(v).rep)).count()
+}
+
+/// What the code charges, and where.
+fn charges(asks: bool) -> Vec<Op<Check>> {
+    let g = Graph::build(&Toy { code: vec![I::Int(2, 1), I::Return(2)], peels: false, asks }, 0).expect("a graph");
+    g.blocks().flat_map(|(_, b)| b.insts()).map(|&v| g.inst(v).op.clone()).filter(|op| matches!(op, Op::Charge(_) | Op::Poll(_))).collect()
+}
+
+#[test]
+fn what_is_owed_is_paid_before_somebody_asks_and_else_with_the_rest() {
+    assert!(matches!(charges(true)[..], [Op::Charge(5), Op::Poll(_), Op::Charge(2)]), "{:?}", charges(true));
+    assert!(matches!(charges(false)[..], [Op::Charge(7)]), "{:?}", charges(false));
 }
 
 fn loads(g: &Graph<Cells>) -> usize {
@@ -267,7 +297,7 @@ fn run(mut g: Graph<Cells>, mut cells: [u64; 2], n: u64) -> (u64, [u64; 2]) {
         c.check(some, true, fs, 1);
         None
     });
-    let host = Host { resume: resume as *const () as usize, poll: poll as *const () as usize, first: 0 };
+    let host = Host { resume: resume as *const () as usize, poll: poll as *const () as usize, first: 0, values: <Context>::AT };
     let made = BACKEND.with(|b| b.compile(&g, "f", 3, &host)).unwrap_or_else(|e| panic!("{e}\n{}", g.dump()));
     let mut code = Code::new().expect("a code cache");
     let at = code.install(made).expect("memory");
@@ -370,7 +400,7 @@ fn an_object_that_became_something_else_on_one_way_is_made_where_they_meet() {
     assert_eq!([4, 6].map(|n| run(build(ways.clone(), 0, false), [0, 0], n).0), [3010, 2005]);
     // Around a loop it can be of one kind only
     let around = vec![New(2, 1), Int(3, 0), Int(4, 1), Add(3, 3, 4), Grow(2, 3), Less(3, 1, 3), Return(2)];
-    let g = Graph::build(&Toy { code: around, peels: false }, 0).expect("a graph");
+    let g = Graph::build(&Toy { code: around, peels: false, asks: true }, 0).expect("a graph");
     g.verify().expect("a graph");
     // One that is only in a cell
     let g = build(vec![New(2, 1), Put(0, 2), Get(3, 0), Return(3)], 0, false);

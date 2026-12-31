@@ -193,7 +193,7 @@ impl Link {
 
     /// Where the `i`-th argument is given, or the `i`-th register where a loop is entered.
     fn value(i: usize) -> Result<i32, String> {
-        if i < Context::VALUES { Ok(Self::field(offset_of!(Context, values) + 8 * i)) } else { Err("too many registers to enter with".into()) }
+        if i < <Context>::VALUES { Ok(Self::field(offset_of!(Context, values) + 8 * i)) } else { Err("too many registers to enter with".into()) }
     }
 
     /// The `i`-th word a function or loop is entered with, as a value of type `rep`.
@@ -422,7 +422,7 @@ where
         // An instruction leaves at one place
         self.next.set(number + graph.insts.len() as u64);
         self.relies(&graph, number, true);
-        let host = Host { resume: resume::<'b, I, P> as *const () as usize, poll: poll as *const () as usize, first: number };
+        let host = Host { resume: resume::<'b, I, P> as *const () as usize, poll: poll as *const () as usize, first: number, values: <Context>::AT };
         Ok(Job { f, pc, graph, host, code: Err("it was not compiled".into()) })
     }
 

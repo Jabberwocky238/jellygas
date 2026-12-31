@@ -113,11 +113,13 @@ pub struct Access {
     pub signed: bool,
     /// A load may be made wherever its address is at hand, also ahead of the checks and branches it comes after.
     pub anywhere: bool,
+    /// Nothing writes there as long as the code runs, so that a load that may be made anywhere is no more than a calculation.
+    pub lasting: bool,
 }
 
 impl Access {
     /// A word of 8 bytes.
-    pub const WORD: Self = Self { bytes: 8, signed: false, anywhere: false };
+    pub const WORD: Self = Self { bytes: 8, signed: false, anywhere: false, lasting: false };
 }
 
 /// What an operation does besides giving a value, and so what may be done with it.
@@ -153,6 +155,11 @@ pub trait Node {
 
     fn effect(&self) -> Effect {
         Effect::Write
+    }
+
+    /// What a frame state may have in its stead when nothing but states reads it: the runtime makes the same of that, of the type that has.
+    fn saved(&self) -> Option<V> {
+        None
     }
 }
 
@@ -273,7 +280,13 @@ impl<N: Node> Op<N> {
         match self {
             Op::Bits(_) | Op::Reserved(_) | Op::Unary(..) | Op::Compare(..) | Op::Convert(..) | Op::Select(..) => Effect::Pure,
             Op::Binary(op, ..) if !matches!(op, Binary::Div | Binary::DivU | Binary::Rem | Binary::RemU) => Effect::Pure,
-            Op::Load(access, ..) if access.anywhere => Effect::Read,
+            Op::Load(Access { anywhere: true, lasting, .. }, ..) => {
+                if *lasting {
+                    Effect::Pure
+                } else {
+                    Effect::Read
+                }
+            }
             Op::Binary(..) | Op::Load(..) | Op::Param(_) | Op::Phi(_) => Effect::Fixed,
             Op::Overflowing(..) | Op::Check(..) => Effect::Guard,
             Op::Language(n) => n.effect(),

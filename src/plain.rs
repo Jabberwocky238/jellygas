@@ -403,12 +403,12 @@ impl<'m> Source for PlainFunction<'m> {
             }
             Kind::Load(bytes, signed) => {
                 let at = self.address(h, a, x, bytes);
-                h.push(Op::Load(Access { bytes, signed, anywhere: false }, at, 0), ty)
+                h.push(Op::Load(Access { bytes, signed, anywhere: false, lasting: false }, at, 0), ty)
             }
             Kind::Store(bytes) => {
                 let at = self.address(h, a, x, bytes);
                 let x = Self::get(h, d, ty);
-                h.push(Op::Store(Access { bytes, signed: false, anywhere: false }, at, 0, x), Rep::None);
+                h.push(Op::Store(Access { bytes, signed: false, anywhere: false, lasting: false }, at, 0, x), Rep::None);
                 return Ok(Flow::Next);
             }
             Kind::Jump => return Ok(Flow::Jump(to)),

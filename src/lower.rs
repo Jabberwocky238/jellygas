@@ -12,23 +12,35 @@ use crate::op::{Access, B, Binary, Compare, Convert, Effect, Fs, Op, Overflowing
 use crate::order::Order;
 use crate::unit::Unit as Out;
 
-/// What machine code shares with the runtime. Its address is the first word of every function; the embedder's own state can follow it.
+/// What machine code shares with the runtime. Its address is the first word of every function.
 #[repr(C)]
 #[derive(Debug)]
-pub struct Context {
+pub struct Context<T = ()> {
     /// The instructions of the interpreter that may still run before the next poll; the runtime sets it to 0 to be asked soon.
     pub budget: i64,
     /// The exit machine code left by last: `Host::first` and its index.
     pub exit: u64,
+    /// What the runtime has for its own functions and nodes; near the start, where machine code gets at it with one instruction.
+    pub own: T,
     /// What it had in its values then ([`Left::word`](crate::Left::word)).
-    pub values: [u64; Self::VALUES],
+    pub values: [u64; VALUES],
+}
+
+const VALUES: usize = 2048;
+
+impl<T> Context<T> {
+    pub const VALUES: usize = VALUES;
+    /// Where the values are ([`Host::values`]).
+    pub const AT: usize = offset_of!(Self, values);
+
+    pub fn with(budget: i64, own: T) -> Self {
+        Self { budget, exit: 0, own, values: [0; VALUES] }
+    }
 }
 
 impl Context {
-    pub const VALUES: usize = 2048;
-
     pub fn new(budget: i64) -> Self {
-        Self { budget, exit: 0, values: [0; Self::VALUES] }
+        Self::with(budget, ())
     }
 }
 
@@ -42,6 +54,8 @@ pub struct Host {
     pub poll: usize,
     /// The number of the code's first exit.
     pub first: u64,
+    /// Where the values are in the context: [`Context::AT`].
+    pub values: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,8 +82,8 @@ pub struct Exit {
 }
 
 impl Exit {
-    /// What the machine code writes to the context when it leaves here, as the `n`-th exit of its block.
-    pub(crate) fn machine(&self, n: u32) -> mliruno::target::Exit {
+    /// What the machine code writes to the context when it leaves here, as the `n`-th exit of its block; the values are at `base` there.
+    pub(crate) fn machine(&self, n: u32, base: usize) -> mliruno::target::Exit {
         let written = self.values.iter().filter_map(|&(_, rep, saved)| if let Saved::At(i) = saved { Some((rep, i)) } else { None });
         written.fold(mliruno::target::Exit::new(n), |exit, (rep, i)| {
             let ty = match rep {
@@ -79,18 +93,18 @@ impl Exit {
                 Rep::F32 => ExitType::Float(32),
                 Rep::F64 => ExitType::Float(64),
             };
-            let at = u32::try_from(offset_of!(Context, values) + 8 * i).expect("a context of less than 4 GB");
+            let at = u32::try_from(base + 8 * i).expect("a context of less than 4 GB");
             exit.value(ExitValue::new(at, ty))
         })
     }
 
     /// The value `v`, which the exit's state reads: its bits, the high ones 0, and type.
-    pub(crate) fn word(&self, machine: &mliruno::target::Exit, cx: &Context, v: V) -> Option<(u64, Rep)> {
+    pub(crate) fn word<T>(&self, machine: &mliruno::target::Exit, cx: &Context<T>, v: V) -> Option<(u64, Rep)> {
         let i = self.values.binary_search_by_key(&v, |x| x.0).ok()?;
         let (_, rep, saved) = self.values[i];
         let word = match saved {
             Saved::Bits(x) => x,
-            Saved::At(i) => cx.values[(machine.values()[i].offset() as usize - offset_of!(Context, values)) / 8],
+            Saved::At(i) => cx.values[(machine.values()[i].offset() as usize - Context::<T>::AT) / 8],
         };
         Some((word, rep))
     }
@@ -302,7 +316,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                 (v, inst.rep, saved)
             };
             exit.values = read.into_iter().map(saved).collect();
-            if at > Context::VALUES {
+            if at > VALUES {
                 return Err("a frame state with too many values".into());
             }
             newest.push(saves.add(exit.values.iter().filter(|x| matches!(x.2, Saved::At(_))).map(|x| x.0)));
@@ -326,7 +340,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             let next = loop {
                 self.catch_up(node.value, &mut now)?;
                 let word = self.word(node.value)?;
-                self.set_field(offset_of!(Context, values) + 8 * node.slot, word)?;
+                self.set_field(self.host.values + 8 * node.slot, word)?;
                 match store(node.older) {
                     Some(b) => break b,
                     None => node = &saves.nodes[node.older.expect("a value no block starts with")],

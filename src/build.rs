@@ -849,9 +849,18 @@ impl<L: Language> Walk<L> {
     }
 
     fn take_toll<S: Source<Language = L>>(&mut self, s: &S, act: &Act<S>, to: u32, place: &mut Place<S>) -> Result<(), String> {
-        place.owed += s.toll();
-        self.settle(place, 0);
-        self.here(s, act, to, place, |h| s.poll(h))
+        let owed = core::mem::take(&mut place.owed) + s.toll();
+        let (at, before) = (place.at, self.g.block_mut(place.at).insts.len());
+        self.here(s, act, to, place, |h| s.poll(h))?;
+        let insts = &self.g.block_mut(at).insts;
+        if place.at == at && insts.len() == before {
+            // Nobody asks here
+            place.owed = owed;
+        } else if owed > 0 {
+            self.pay(at, owed);
+            self.g.block_mut(at).insts[before..].rotate_right(1);
+        }
+        Ok(())
     }
 
     /// The instructions of the block that starts at `b`.

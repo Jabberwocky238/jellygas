@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::graph::{Graph, Language};
-use crate::op::{self, B, Fs, Op, Rep, V};
+use crate::op::{self, B, Fs, Node, Op, Rep, V};
 
 /// Where a node was: what is pushed takes its place.
 pub struct Cursor<'g, L: Language> {
@@ -95,8 +95,35 @@ impl<L: Language> Cursor<'_, L> {
 }
 
 impl<L: Language> Graph<L> {
+    /// Has the frame states read what may stand for a value ([`Node::saved`]) that nothing else reads; those values are then read by nobody.
+    fn save_originals(&mut self) -> Vec<bool> {
+        let original = |g: &Self, v: V| if let Op::Language(n) = &g.inst(v).op { n.saved() } else { None };
+        let mut read = vec![false; self.insts.len()];
+        let live = || self.blocks.iter().flat_map(|b| &b.insts).copied();
+        let mut work: Vec<V> = live().filter(|&v| original(self, v).is_none()).collect();
+        while let Some(v) = work.pop() {
+            self.inst(v).op.operands(|x| {
+                if !core::mem::replace(&mut read[x as usize], true) && original(self, x).is_some() {
+                    work.push(x);
+                }
+            });
+        }
+        let unread: Vec<bool> = (0..).zip(read).map(|(v, read)| !read && original(self, v).is_some()).collect();
+        let mut states = core::mem::take(&mut self.states);
+        for s in &mut states {
+            s.values_mut(|v| {
+                while unread[*v as usize] {
+                    *v = original(self, *v).expect("what may stand for it");
+                }
+            });
+        }
+        self.states = states;
+        unread
+    }
+
     /// Replaces every node of the language by what `f` pushes for it; `f` gives what stands for the node's value, when it has one.
     pub fn expand(&mut self, mut f: impl FnMut(&L::Node, &mut Cursor<'_, L>) -> Option<V>) {
+        let unread = self.save_originals();
         let hoisted: BTreeMap<V, Fs> = self.hoisted.iter().copied().collect();
         let mut is: Vec<Option<V>> = vec![None; self.insts.len()];
         for b in 0..op::index(self.blocks.len()) {
@@ -106,6 +133,9 @@ impl<L: Language> Graph<L> {
             let insts = core::mem::take(&mut self.blocks[b as usize].insts);
             let mut at = b;
             for v in insts {
+                if unread.get(v as usize) == Some(&true) {
+                    continue;
+                }
                 if let Op::Language(n) = &self.inst(v).op {
                     let n = n.clone();
                     let mut cursor = Cursor { g: self, at, was: hoisted.get(&v).copied() };

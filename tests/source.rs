@@ -247,7 +247,7 @@ struct Compiler {
 
 impl Default for Compiler {
     fn default() -> Self {
-        Self { backend: Isa::default().backend(), host: Host { resume: never as *const () as usize, poll: never as *const () as usize, first: 0 } }
+        Self { backend: Isa::default().backend(), host: Host { resume: never as *const () as usize, poll: never as *const () as usize, first: 0, values: <Context>::AT } }
     }
 }
 

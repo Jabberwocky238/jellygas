@@ -25,7 +25,7 @@ pub struct Left<'c> {
 
 impl Left<'_> {
     /// The value `v`, which the exit's state reads: its bits, the high ones 0, and type.
-    pub fn word(&self, cx: &Context, v: V) -> Option<(u64, Rep)> {
+    pub fn word<T>(&self, cx: &Context<T>, v: V) -> Option<(u64, Rep)> {
         self.exit.word(self.machine, cx, v)
     }
 }
@@ -47,9 +47,9 @@ impl Code {
         if self.blocks.range(..end.max(c.first + 1)).next_back().is_some_and(|(&first, (_, exits))| first >= c.first || first + exits.len() as u64 > c.first) {
             return Err(format!("the exits {}..{end} are another code's", c.first));
         }
-        let id = self.cache.install(&SingleThreadExecutor, CodeTier::Optimized, &c.block, &|_| None).map_err(|e| e.to_string())?;
+        let id = self.cache.install(&SingleThreadExecutor, CodeTier::Optimized, &c.block(), &|_| None).map_err(|e| e.to_string())?;
         for (n, exit) in (0..).zip(&c.exits) {
-            self.cache.add_exit(id, exit.machine(n)).map_err(|e| e.to_string())?;
+            self.cache.add_exit(id, exit.machine(n, c.values)).map_err(|e| e.to_string())?;
         }
         if !c.exits.is_empty() {
             self.blocks.insert(c.first, (id, c.exits));
@@ -65,6 +65,13 @@ impl Code {
         }
     }
 
+    /// Where the code itself is whose first exit has this number, for who sees to it that nobody calls it any more when it is replaced: one jump less than by
+    /// its entry. Code without exits has only that.
+    pub fn start(&self, first: u64) -> Option<*const u8> {
+        let (at, _) = self.cache.range(self.blocks.get(&first)?.0)?;
+        Some(core::ptr::with_exposed_provenance(usize::try_from(at).expect("an address")))
+    }
+
     /// Where to call what is installed as `name`.
     pub fn entry(&self, name: &str) -> Option<*const u8> {
         self.cache.function(name).map(|f| core::ptr::with_exposed_provenance(usize::try_from(f.addr()).expect("an address")))
@@ -76,7 +83,7 @@ impl Code {
     }
 
     /// The exit the machine code that runs with `cx` has left by last.
-    pub fn left(&self, cx: &Context) -> Option<Left<'_>> {
+    pub fn left<T>(&self, cx: &Context<T>) -> Option<Left<'_>> {
         let (first, (id, exits)) = self.blocks.range(..=cx.exit).next_back()?;
         let n = cx.exit - first;
         Some(Left { exit: exits.get(usize::try_from(n).ok()?)?, machine: self.cache.exit(*id, u32::try_from(n).ok()?)? })

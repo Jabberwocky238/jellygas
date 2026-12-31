@@ -74,17 +74,21 @@ impl Isa {
 #[derive(Debug)]
 pub struct Compiled {
     pub(crate) name: String,
-    pub(crate) block: CodeBlock,
+    code: Vec<u8>,
     /// The number of its first exit.
     pub(crate) first: u64,
+    pub(crate) values: usize,
     pub(crate) exits: Vec<Exit>,
-    size: usize,
 }
 
 impl Compiled {
-    /// The bytes of the code.
-    pub fn size(&self) -> usize {
-        self.size
+    /// The code.
+    pub fn bytes(&self) -> &[u8] {
+        &self.code
+    }
+
+    pub(crate) fn block(&self) -> CodeBlock {
+        CodeBlock::new(self.code.clone(), LOOP_ALIGN as u64).symbol(&*self.name, 0)
     }
 
     pub fn exits(&self) -> &[Exit] {
@@ -102,7 +106,7 @@ impl Backend {
         let mut cfg = ControlFlowGraph::new(&self.ctx);
         let (unit, exits) = Lower::run(g, params, host, Unit::new(&self.ctx, &self.dialects, StaticSingleAssignment::new(&mut cfg)))?;
         let code = self.assemble(unit.finish())?;
-        Ok(Compiled { name: name.into(), size: code.len(), block: CodeBlock::new(code, LOOP_ALIGN as u64).symbol(name, 0), first: host.first, exits })
+        Ok(Compiled { name: name.into(), code, first: host.first, values: host.values, exits })
     }
 
     fn assemble(&self, mut ssa: StaticSingleAssignment<'_>) -> Result<Vec<u8>, String> {
