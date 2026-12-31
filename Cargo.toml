@@ -6,8 +6,6 @@ edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Jabberwocky238/jellygas"
 readme = "README.md"
-# Not on crates.io yet
-publish = false
 
 [dependencies]
 mliruno = { version = "=0.4.0-stage.1", default-features = false }
