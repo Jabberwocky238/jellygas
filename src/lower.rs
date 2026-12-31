@@ -1,13 +1,14 @@
 //! A graph to an `llvm.func`: every instruction is an SSA value, a phi an argument of its block.
 
 use core::mem::offset_of;
+use std::collections::BTreeMap;
 
 use mliruno::context::{BlockId, Ty, ValueId};
 use mliruno::format::dialects::llvm::{FCmpPredicate, ICmpPredicate};
 use mliruno::target::{ExitType, ExitValue};
 
 use crate::graph::{Graph, Language};
-use crate::op::{Access, B, Binary, Compare, Convert, Fs, Op, Overflowing, Rep, Unary, V};
+use crate::op::{Access, B, Binary, Compare, Convert, Effect, Fs, Op, Overflowing, Rep, Unary, V};
 use crate::order::Order;
 use crate::unit::Unit as Out;
 
@@ -31,10 +32,11 @@ impl Context {
     }
 }
 
-/// The runtime's side. Both functions take the address of the context and give a word, by the C calling convention.
+/// The runtime's side. Both functions take the address of the context first and give a word, by the C calling convention.
 #[derive(Clone, Copy, Debug)]
 pub struct Host {
-    /// Goes on in the interpreter from `Context::exit`; what it gives is what the function returns, so a caller need not know which of the two ran.
+    /// Goes on in the interpreter from `Context::exit`; what it gives is what the function returns, so a caller need not know which of the two ran. It also
+    /// takes the address of the words the function has [reserved](crate::Graph::reserve), or 0.
     pub resume: usize,
     /// Asked when the budget is spent: 0 to go on.
     pub poll: usize,
@@ -54,8 +56,12 @@ enum Saved {
 pub struct Exit {
     /// The frames to go on with.
     pub state: Fs,
-    /// What failed.
+    /// What the code that left had run and not charged: who goes on takes it from the budget.
+    pub owed: u32,
+    /// What failed; of several that share the exit, the first.
     pub inst: V,
+    /// What was noted of it ([`Graph::note`](crate::Graph::note)), or 0.
+    pub why: u32,
     /// The state `inst` had before it was moved out of its loop.
     pub was: Option<Fs>,
     values: Vec<(V, Rep, Saved)>,
@@ -113,6 +119,54 @@ pub(crate) struct Lower<'g, 'c, L: Language> {
     /// The blocks that seldom run, in order: they come last.
     aside: Vec<BlockId>,
     exits: Vec<(Exit, BlockId)>,
+    /// The exits of the guards that have a note, by their states and it.
+    noted: BTreeMap<(Fs, Option<Fs>, u32), usize>,
+    /// Values only exits read, which they work out themselves.
+    late: Vec<bool>,
+}
+
+/// The values the exits store, as a tree: a path from the root is the values of some exit from its oldest on, each in the word of its depth. Exits that agree
+/// on the older ones share the code that stores them.
+#[derive(Default)]
+struct Saves {
+    nodes: Vec<Save>,
+    find: BTreeMap<(Option<usize>, V), usize>,
+}
+
+struct Save {
+    value: V,
+    slot: usize,
+    older: Option<usize>,
+    /// How many ways lead here: the exits whose newest value this is, which count twice, and the next newer values.
+    ways: usize,
+}
+
+impl Saves {
+    /// Adds an exit that stores `values`, oldest first; its newest.
+    fn add(&mut self, values: impl Iterator<Item = V>) -> Option<usize> {
+        let mut at = None;
+        for (slot, value) in values.enumerate() {
+            let nodes = &mut self.nodes;
+            let node = *self.find.entry((at, value)).or_insert_with(|| {
+                if let Some(older) = at {
+                    let older: &mut Save = &mut nodes[older];
+                    older.ways += 1;
+                }
+                nodes.push(Save { value, slot, older: at, ways: 0 });
+                nodes.len() - 1
+            });
+            at = Some(node);
+        }
+        if let Some(newest) = at {
+            self.nodes[newest].ways += 2;
+        }
+        at
+    }
+
+    /// Whether a block starts with this value; else the one that stores the next newer goes on with it.
+    fn starts(&self, n: usize) -> bool {
+        self.nodes[n].ways != 1
+    }
 }
 
 impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
@@ -120,8 +174,22 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         let params = out.function("f", params);
         let context = out.pointer(*params.first().ok_or("a function without a context")?);
         let stack = (g.reserved > 0).then(|| out.stack(g.reserved));
-        let mut me = Self { g, host, out, params, context, stack, values: vec![None; g.insts.len()], blocks: vec![None; g.blocks.len()], aside: Vec::new(), exits: Vec::new() };
+        let mut me = Self {
+            g,
+            host,
+            out,
+            params,
+            context,
+            stack,
+            values: vec![None; g.insts.len()],
+            blocks: vec![None; g.blocks.len()],
+            aside: Vec::new(),
+            exits: Vec::new(),
+            noted: BTreeMap::new(),
+            late: Vec::new(),
+        };
         let order = Order::new(g);
+        me.late = me.read_by_exits(&order);
         for &b in &order.blocks[1..] {
             let block = me.out.block();
             me.blocks[b as usize] = Some(block);
@@ -141,6 +209,9 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             let first = me.out.at();
             laid[b as usize].push(first);
             for &v in &g.block(b).insts {
+                if me.late[v as usize] {
+                    continue;
+                }
                 if let Some(x) = me.inst(b, v, &mut laid[b as usize])? {
                     me.values[v as usize] = Some(x);
                 }
@@ -158,51 +229,121 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
     /// The block that goes back to the interpreter with `fs` for `v`.
     fn exit(&mut self, fs: Fs, v: V) -> BlockId {
         let was = self.g.hoisted.iter().find(|(x, _)| *x == v).map(|x| x.1);
+        let note = self.g.notes.get(&v).copied();
+        if let Some(why) = note {
+            let next = self.exits.len();
+            let i = *self.noted.entry((fs, was, why)).or_insert(next);
+            if i != next {
+                return self.exits[i].1;
+            }
+        }
         let block = self.out.block();
-        self.exits.push((Exit { state: fs, inst: v, was, values: Vec::new() }, block));
+        self.exits.push((Exit { state: fs, owed: self.g.state(fs).owed, inst: v, why: note.unwrap_or(0), was, values: Vec::new() }, block));
         block
+    }
+
+    /// What nothing but frame states reads and depends on its operands alone.
+    fn read_by_exits(&self, order: &Order) -> Vec<bool> {
+        let g = self.g;
+        let mut late = vec![false; g.insts.len()];
+        let insts: Vec<V> = order.blocks.iter().flat_map(|&b| &g.block(b).insts).copied().collect();
+        for &v in &insts {
+            let op = &g.inst(v).op;
+            late[v as usize] = op.effect() == Effect::Pure && !matches!(op, Op::Bits(_));
+        }
+        // Who reads a value comes after it, but for the phis of loops, and those are not late
+        for &v in insts.iter().filter(|&&v| matches!(g.inst(v).op, Op::Phi(_))) {
+            g.inst(v).op.operands(|x| late[x as usize] = false);
+        }
+        for &v in insts.iter().rev() {
+            if !late[v as usize] {
+                g.inst(v).op.operands(|x| late[x as usize] = false);
+            }
+        }
+        late
+    }
+
+    /// Works out here what `v` needs of what is late; `now` are those that have a value for the time being.
+    fn catch_up(&mut self, v: V, now: &mut Vec<V>) -> Lowering<()> {
+        if !self.late[v as usize] || self.values[v as usize].is_some() {
+            return Ok(());
+        }
+        let g = self.g;
+        let mut operands = Vec::new();
+        g.inst(v).op.operands(|x| operands.push(x));
+        for x in operands {
+            self.catch_up(x, now)?;
+        }
+        self.values[v as usize] = self.inst(g.inst(v).block, v, &mut Vec::new())?;
+        now.push(v);
+        Ok(())
     }
 
     fn leave(&mut self) -> Lowering<()> {
         if self.exits.is_empty() {
             return Ok(());
         }
-        let leave = self.out.block();
-        for i in 0..self.exits.len() {
-            let (exit, block) = &self.exits[i];
-            self.out.start(*block);
-            self.aside.push(*block);
+        let mut saves = Saves::default();
+        let mut newest = Vec::with_capacity(self.exits.len());
+        for (exit, _) in &mut self.exits {
             let mut read = Vec::new();
             self.g.state(exit.state).values(|v| read.push(v));
             read.sort_unstable();
             read.dedup();
-            let mut values = Vec::with_capacity(read.len());
             let mut at = 0;
-            for v in read {
+            let saved = |v: V| {
                 let inst = self.g.inst(v);
                 let saved = if let Op::Bits(x) = inst.op {
                     Saved::Bits(x)
                 } else {
-                    if at == Context::VALUES {
-                        return Err("a frame state with too many values".into());
-                    }
-                    let word = self.word(v)?;
-                    self.set_field(offset_of!(Context, values) + 8 * at, word)?;
                     at += 1;
                     Saved::At(at - 1)
                 };
-                values.push((v, inst.rep, saved));
+                (v, inst.rep, saved)
+            };
+            exit.values = read.into_iter().map(saved).collect();
+            if at > Context::VALUES {
+                return Err("a frame state with too many values".into());
             }
-            self.exits[i].0.values = values;
-            let owed = self.g.state(self.exits[i].0.state).owed;
-            self.charge(owed)?;
+            newest.push(saves.add(exit.values.iter().filter(|x| matches!(x.2, Saved::At(_))).map(|x| x.0)));
+        }
+        let leave = self.out.block();
+        let starts: Vec<Option<BlockId>> = (0..saves.nodes.len()).map(|n| saves.starts(n).then(|| self.out.block())).collect();
+        let store = |n: Option<usize>| n.map_or(Some(leave), |n| starts[n]);
+        for (i, newest) in newest.into_iter().enumerate() {
+            let block = self.exits[i].1;
+            self.out.start(block);
+            self.aside.push(block);
             let id = self.int(Rep::I64, self.host.first + i as u64);
             self.set_field(offset_of!(Context, exit), id)?;
-            self.out.br(leave, Vec::new());
+            self.out.br(store(newest).expect("the newest value of an exit starts a block"), Vec::new());
+        }
+        for (first, block) in starts.iter().enumerate().filter_map(|(n, b)| Some((n, (*b)?))) {
+            self.out.start(block);
+            self.aside.push(block);
+            let mut now = Vec::new();
+            let mut node = &saves.nodes[first];
+            let next = loop {
+                self.catch_up(node.value, &mut now)?;
+                let word = self.word(node.value)?;
+                self.set_field(offset_of!(Context, values) + 8 * node.slot, word)?;
+                match store(node.older) {
+                    Some(b) => break b,
+                    None => node = &saves.nodes[node.older.expect("a value no block starts with")],
+                }
+            };
+            self.out.br(next, Vec::new());
+            for v in now {
+                self.values[v as usize] = None;
+            }
         }
         self.out.start(leave);
         self.aside.push(leave);
-        let x = self.call(self.host.resume);
+        let stack = match self.stack {
+            Some(at) => at,
+            None => self.int(Rep::I64, 0),
+        };
+        let x = self.call(self.host.resume, &[stack]);
         self.out.ret(x);
         Ok(())
     }
@@ -304,11 +445,12 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         Ok(())
     }
 
-    /// Calls a function of the host.
-    fn call(&mut self, address: usize) -> ValueId {
+    /// Calls a function of the host, with the context and `args`.
+    fn call(&mut self, address: usize, args: &[ValueId]) -> ValueId {
         let f = self.int(Rep::I64, address as u64);
         let f = self.out.pointer(f);
-        self.out.call(f, &[self.params[0]])
+        let args: Vec<ValueId> = self.params[..1].iter().chain(args).copied().collect();
+        self.out.call(f, &args)
     }
 
     fn address(&mut self, base: V, offset: i32) -> Lowering<ValueId> {
@@ -477,7 +619,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         let on = self.out.at();
         self.out.start(ask);
         self.aside.push(ask);
-        let answer = self.call(self.host.poll);
+        let answer = self.call(self.host.poll, &[]);
         let zero = self.int(Rep::I64, 0);
         let go = self.out.icmp(ICmpPredicate::Eq, answer, zero);
         self.out.cond_br(go, (on, Vec::new()), (exit, Vec::new()));
@@ -705,6 +847,7 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
             Convert::Sext if from == Rep::I32 && to == Rep::I64 => Out::sext,
             Convert::IntToFloat if !ff && tf => Out::signed_to_float,
             Convert::UintToFloat if !ff && tf => Out::unsigned_to_float,
+            Convert::Truncate if ff && !tf => Out::float_to_signed,
             Convert::FloatToInt | Convert::FloatToUint if ff && !tf => return self.saturate(x, from, to, op == Convert::FloatToInt),
             Convert::Float if from == Rep::F64 && to == Rep::F32 => Out::float_trunc,
             Convert::Float if from == Rep::F32 && to == Rep::F64 => Out::float_ext,

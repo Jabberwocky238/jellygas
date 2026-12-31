@@ -1,5 +1,7 @@
 //! What is known of bytecode before a graph is built of it: where blocks start, in which order they come, and which registers are read later.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::op;
 use crate::source::Step;
 
@@ -25,6 +27,43 @@ impl Bits {
     }
 }
 
+/// Where the block goes that `pc` is in.
+fn successors(steps: &[Step], starts: impl Fn(usize) -> bool, mut pc: usize) -> Vec<u32> {
+    loop {
+        let s = &steps[pc];
+        if !s.targets.is_empty() || !s.next || starts(pc + 1) {
+            let next = s.next.then(|| op::index(pc + 1));
+            return s.targets.iter().copied().chain(next).collect();
+        }
+        pc += 1;
+    }
+}
+
+/// The loops around the head of one, which is the first, from the inside out: their heads and their blocks.
+pub(crate) fn around(steps: &[Step], head: u32) -> Vec<(u32, BTreeSet<u32>)> {
+    let order = blocks(steps, &[0, head]);
+    let rank: BTreeMap<u32, usize> = order.iter().copied().zip(0..).collect();
+    let mut before: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &b in &order {
+        for t in successors(steps, |pc| rank.contains_key(&op::index(pc)), b as usize) {
+            before.entry(t).or_default().push(b);
+        }
+    }
+    let body = |h: u32| {
+        let mut work: Vec<u32> = before.get(&h)?.iter().copied().filter(|b| rank[b] >= rank[&h]).collect();
+        let mut body = BTreeSet::from([h]);
+        while let Some(b) = work.pop() {
+            if body.insert(b) {
+                work.extend(before.get(&b).into_iter().flatten());
+            }
+        }
+        (body.len() > 1 || before[&h].contains(&h)).then_some((h, body))
+    };
+    let mut loops: Vec<_> = order.iter().filter_map(|&h| body(h)).filter(|(_, body)| body.contains(&head)).collect();
+    loops.sort_by_key(|(h, body)| (body.len(), *h != head));
+    if loops.first().is_none_or(|l| l.0 != head) { Vec::new() } else { loops }
+}
+
 /// Where blocks start, each after those that lead to it except around a loop.
 pub(crate) fn blocks(steps: &[Step], entered: &[u32]) -> Vec<u32> {
     let mut starts = vec![false; steps.len()];
@@ -37,16 +76,7 @@ pub(crate) fn blocks(steps: &[Step], entered: &[u32]) -> Vec<u32> {
             starts[pc + 1] = true;
         }
     }
-    let successors = |mut pc: usize| {
-        loop {
-            let s = &steps[pc];
-            if !s.targets.is_empty() || !s.next || starts[pc + 1] {
-                let next = s.next.then(|| op::index(pc + 1));
-                return s.targets.iter().copied().chain(next).collect::<Vec<_>>();
-            }
-            pc += 1;
-        }
-    };
+    let successors = |pc| successors(steps, |pc| starts[pc], pc);
     let mut seen = vec![false; steps.len()];
     let mut order = Vec::new();
     for &start in entered {

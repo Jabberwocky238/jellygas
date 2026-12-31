@@ -45,6 +45,12 @@ pub enum Flow<S> {
 pub trait Fact: Clone + PartialEq {
     /// Whether it is of values alone, so that nothing that happens later can make it wrong. It holds in a loop entered with it; another is forgotten there.
     fn lasts(&self) -> bool;
+
+    /// The same of `f(v)` instead of each value `v`. A loop is entered with a fact that has this, also with that of its phis, until a way back to its head
+    /// turns out to have made it wrong.
+    fn map(&self, _f: &dyn Fn(V) -> V) -> Option<Self> {
+        None
+    }
 }
 
 /// Of a language without facts.
@@ -54,10 +60,33 @@ impl Fact for core::convert::Infallible {
     }
 }
 
+/// How far calls are gone into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inlining {
+    /// Calls in calls.
+    pub depth: u32,
+    /// The instructions of a function that is.
+    pub size: usize,
+    /// And of all of them in a graph.
+    pub total: usize,
+    /// How often a function may be on the way to its own call.
+    pub same: u32,
+}
+
+impl Default for Inlining {
+    fn default() -> Self {
+        Self { depth: 4, size: 80, total: 500, same: 1 }
+    }
+}
+
 /// A function of a language.
 pub trait Source: Sized {
     type Language: Language;
     type Fact: Fact;
+
+    /// Whether no two of the places [`Here`] is told of are one when their addresses are different values: the language has checked that. Then what a place
+    /// has is known until [`Here::forget_places`], also after the store.
+    const DISTINCT: bool = false;
 
     fn func(&self) -> <Self::Language as Language>::Func;
 
@@ -74,6 +103,16 @@ pub trait Source: Sized {
     /// Whether the code is entered at `here.pc()`, when there are several places ([`Graph::build_from`](crate::Graph::build_from)).
     fn is_entered(&self, here: &mut Here<'_, Self>) -> Result<V, String> {
         Err(format!("nothing tells whether {} is entered", here.pc()))
+    }
+
+    /// Whether a function that is entered at the head of a loop has the first round of it, and of each loop around it, apart: what that finds out, the types of
+    /// values above all, is known in the others.
+    fn peels(&self) -> bool {
+        false
+    }
+
+    fn inlining(&self) -> Inlining {
+        Inlining::default()
     }
 
     /// What the instruction takes from the budget.

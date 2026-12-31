@@ -99,6 +99,8 @@ pub enum Convert {
     /// A float to a signed integer, saturating; a NaN gives 0.
     FloatToInt,
     FloatToUint,
+    /// A float to a signed integer, when it fits; else it gives some integer, not the same on every machine.
+    Truncate,
     /// Between floats.
     Float,
 }
@@ -129,6 +131,8 @@ pub enum Effect {
     Fixed,
     /// It looks at its operands alone and may go back to the interpreter: it can be earlier, with an earlier state.
     Guard,
+    /// A guard that also looks at memory: it can be earlier where no write is passed.
+    Look,
     /// Anything else.
     Write,
 }

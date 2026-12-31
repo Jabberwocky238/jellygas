@@ -96,7 +96,7 @@ impl<L: Language> Graph<L> {
                 let op = &self.insts[v as usize].op;
                 let mut same = match op.effect() {
                     Effect::Pure | Effect::Guard => true,
-                    Effect::Read => !writes,
+                    Effect::Read | Effect::Look => !writes,
                     Effect::Fixed | Effect::Write => false,
                 };
                 op.operands(|x| same &= !body[self.insts[x as usize].block as usize]);
@@ -125,7 +125,7 @@ impl<L: Language> Graph<L> {
         let mut work: Vec<V> = Vec::new();
         for (b, block) in (0..).zip(&mut self.blocks) {
             if order.reaches(b) {
-                work.extend(block.insts.iter().filter(|&&v| matches!(self.insts[v as usize].op.effect(), Effect::Guard | Effect::Write)));
+                work.extend(block.insts.iter().filter(|&&v| matches!(self.insts[v as usize].op.effect(), Effect::Guard | Effect::Look | Effect::Write)));
             } else {
                 block.insts.clear();
             }

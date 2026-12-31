@@ -676,3 +676,105 @@ fn a_newer_code_is_reached_by_the_old_entry_and_every_exit_is_found() {
     cx.exit = 2;
     assert!(code.left(&cx).is_none(), "there is no such exit");
 }
+
+/// Sums `a` and `b` when both are less than 100, and else gives 1000 `a` and `b`.
+fn attempt(g: &mut G) {
+    g.expand(|n, c| {
+        let ToyNode::Sum(a, b, _) = *n else { return None };
+        let less = |c: &mut jellygas::Cursor<'_, Toy>, x: V| {
+            let most = c.push(Op::Bits(100), Rep::I64);
+            c.push(Op::Compare(Compare::LtU, x, most), Rep::Bool)
+        };
+        c.attempt(
+            Rep::I64,
+            |c, miss| {
+                for x in [a, b] {
+                    let c_ = less(c, x);
+                    c.unless(c_, true, miss);
+                }
+                Some(c.push(Op::Binary(Binary::Add, a, b), Rep::I64))
+            },
+            |c| {
+                let f = c.push(Op::Bits(slow_sum as *const () as u64), Rep::I64);
+                Some(c.push(Op::Call(f, vec![a, b]), Rep::I64))
+            },
+        )
+    });
+}
+
+#[test]
+fn an_attempt_that_misses_anywhere_goes_the_other_way() {
+    let mut g = G::default();
+    let (a, b) = (g.push(0, Op::Param(1), Rep::I64), g.push(0, Op::Param(2), Rep::I64));
+    let fs = state(&mut g, &[a, b]);
+    let sum = g.push(0, Op::Language(ToyNode::Sum(a, b, fs)), Rep::I64);
+    g.push(0, Op::Return(sum), Rep::None);
+    attempt(&mut g);
+    g.verify().expect("a graph");
+    assert_eq!(g.blocks().filter(|(_, b)| b.cold).count(), 1, "one other way for both");
+    let mut code = Code::new(&g);
+    assert_eq!([(3, 4), (300, 4), (3, 400), (300, 400)].map(|(a, b)| code.run(a, b)), [7, slow_sum(300, 4), slow_sum(3, 400), slow_sum(300, 400)]);
+}
+
+#[test]
+fn guards_with_one_note_and_one_state_share_an_exit() {
+    let mut g = G::default();
+    let (a, b) = (g.push(0, Op::Param(1), Rep::I64), g.push(0, Op::Param(2), Rep::I64));
+    let (fs, other) = (state(&mut g, &[a, b]), state(&mut g, &[b]));
+    let zero = g.push(0, Op::Bits(0), Rep::I64);
+    let mut check = |x: V, fs: Fs, why: Option<u32>| {
+        let c = g.push(0, Op::Compare(Compare::Eq, x, zero), Rep::Bool);
+        let v = g.push(0, Op::Check(c, false, fs), Rep::None);
+        if let Some(why) = why {
+            g.note(v, why);
+        }
+        v
+    };
+    // The first two share one; the next has another note, the next another state, and the last two have no note
+    let first = check(a, fs, Some(5));
+    check(b, fs, Some(5));
+    let k = 10;
+    let _ = (check(a, fs, Some(6)), check(a, other, Some(5)), check(a, fs, None), check(a, fs, None));
+    g.push(0, Op::Return(a), Rep::None);
+    let made = Isa::default().backend().compile(&g, "f", 3, &Code::host()).expect("code");
+    assert_eq!(made.exits().iter().map(|e| e.why).collect::<Vec<_>>(), [5, 6, 5, 0, 0]);
+    let mut code = Code::new(&g);
+    assert_eq!(code.run(k, k), k);
+    for (a, b) in [(0, k), (k, 0)] {
+        assert_eq!(code.run(a, b), RESUMED);
+        assert_eq!((code.exit().exit.why, code.left(&g)), (5, (first, vec![Some((a, Rep::I64)), Some((b, Rep::I64))])));
+    }
+}
+
+#[test]
+fn what_only_exits_read_is_right_in_all_of_them() {
+    let mut g = G::default();
+    let (a, b) = (g.push(0, Op::Param(1), Rep::I64), g.push(0, Op::Param(2), Rep::I64));
+    let one = g.push(0, Op::Bits(1), Rep::I64);
+    // Two values made of others, of which one is also returned
+    let next = g.push(0, Op::Binary(Binary::Add, a, one), Rep::I64);
+    let twice = g.push(0, Op::Binary(Binary::Add, next, next), Rep::I64);
+    let sum = g.push(0, Op::Binary(Binary::Add, a, b), Rep::I64);
+    let zero = g.push(0, Op::Bits(0), Rep::I64);
+    for (x, slots) in [(a, vec![a, twice]), (b, vec![a, twice, next, sum])] {
+        let fs = state(&mut g, &slots);
+        let c = g.push(0, Op::Compare(Compare::Eq, x, zero), Rep::Bool);
+        g.push(0, Op::Check(c, false, fs), Rep::None);
+    }
+    g.push(0, Op::Return(sum), Rep::None);
+    let mut code = Code::new(&g);
+    let words = |code: &Code| code.left(&g).1.into_iter().map(|x| x.expect("a value").0).collect::<Vec<_>>();
+    assert_eq!(code.run(3, 4), 7);
+    assert_eq!((code.run(0, 4), words(&code)), (RESUMED, vec![0, 2]));
+    assert_eq!((code.run(3, 0), words(&code)), (RESUMED, vec![3, 8, 4, 3]));
+}
+
+#[test]
+fn a_float_that_fits_is_truncated() {
+    let mut code = unary_code(Rep::F64, |x| Op::Convert(Convert::Truncate, x), Rep::I32);
+    for x in [0.0f64, -0.0, 1.5, -1.5, 2_147_483_647.0, -2_147_483_648.0] {
+        #[expect(clippy::cast_possible_truncation, reason = "as the code does")]
+        let want = u64::from((x as i32).cast_unsigned());
+        assert_eq!(code.run(x.to_bits(), 0) & u64::from(u32::MAX), want, "{x}");
+    }
+}

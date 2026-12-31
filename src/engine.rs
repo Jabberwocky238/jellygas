@@ -781,6 +781,7 @@ where
             let number = self.running.borrow().last().expect("the code that left").0;
             let Made { graph: g, left: counts, .. } = made.get_mut(&number).expect("it is there as long as it runs");
             let state = g.state(left.exit.state);
+            s.cx.budget -= i64::from(left.exit.owed);
             // The outermost was counted when the machine code was entered
             s.depth += state.frames.len() as u64 - 1;
             let value = |v: V| left.word(&s.cx, v).expect("a value of the state").0;

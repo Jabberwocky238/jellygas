@@ -9,32 +9,38 @@ struct Toy;
 enum ToyNode {
     /// Fails for a word that is no integer.
     IsInt(V, Fs),
+    /// Fails for an object that has not this field.
+    Has(V, Fs),
     Print(V),
 }
 
 impl Node for ToyNode {
     fn operands(&self, f: &mut dyn FnMut(V)) {
-        let (ToyNode::IsInt(v, _) | ToyNode::Print(v)) = self;
+        let (ToyNode::IsInt(v, _) | ToyNode::Has(v, _) | ToyNode::Print(v)) = self;
         f(*v);
     }
 
     fn operands_mut(&mut self, f: &mut dyn FnMut(&mut V)) {
-        let (ToyNode::IsInt(v, _) | ToyNode::Print(v)) = self;
+        let (ToyNode::IsInt(v, _) | ToyNode::Has(v, _) | ToyNode::Print(v)) = self;
         f(v);
     }
 
     fn frame_state(&self) -> Option<Fs> {
-        if let ToyNode::IsInt(_, fs) = self { Some(*fs) } else { None }
+        if let ToyNode::IsInt(_, fs) | ToyNode::Has(_, fs) = self { Some(*fs) } else { None }
     }
 
     fn set_frame_state(&mut self, to: Fs) {
-        if let ToyNode::IsInt(_, fs) = self {
+        if let ToyNode::IsInt(_, fs) | ToyNode::Has(_, fs) = self {
             *fs = to;
         }
     }
 
     fn effect(&self) -> Effect {
-        if matches!(self, ToyNode::IsInt(..)) { Effect::Guard } else { Effect::Write }
+        match self {
+            ToyNode::IsInt(..) => Effect::Guard,
+            ToyNode::Has(..) => Effect::Look,
+            ToyNode::Print(_) => Effect::Write,
+        }
     }
 }
 
@@ -140,6 +146,21 @@ fn a_load_leaves_the_loop_only_when_nothing_writes_and_it_is_safe_anywhere() {
     assert!(run(FIELD, false));
     assert!(!run(FIELD, true), "the store may change it");
     assert!(!run(WORD, false), "what comes before may be what makes it safe");
+}
+
+#[test]
+fn a_guard_that_looks_at_memory_leaves_the_loop_only_when_nothing_writes() {
+    for writes in [false, true] {
+        let mut c = Counting::new();
+        let within = state(&mut c.g, 5, &[c.i, c.p]);
+        let guard = c.push(Op::Language(ToyNode::Has(c.p, within)), Rep::None);
+        if writes {
+            c.push(Op::Store(WORD, c.p, 16, c.p), Rep::None);
+        }
+        let c = c.close();
+        assert_eq!((c.is_outside(guard), c.is_inside(guard)), (!writes, writes));
+        assert_eq!(c.g.hoisted().len(), usize::from(!writes));
+    }
 }
 
 #[test]

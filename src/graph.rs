@@ -1,6 +1,7 @@
 //! A graph: blocks of instructions in SSA form, and the frames to go back to.
 
 use core::fmt::{Debug, Write};
+use std::collections::BTreeMap;
 
 use crate::frame::Frame;
 use crate::op::{self, B, Fs, Node, Op, Rep, V};
@@ -71,7 +72,7 @@ pub struct FrameState<L: Language> {
     pub writes: Vec<(V, i32, Slot)>,
     /// The register of the innermost frame that the result of the call it is after goes to: compiled code has it from nobody but the runtime.
     pub awaits: Option<u32>,
-    /// The price of what ran and is not charged yet: compiled code charges it when it leaves here.
+    /// The price of what ran and is not charged yet: who goes on from here takes it from the budget.
     pub owed: u32,
 }
 
@@ -127,6 +128,7 @@ pub struct Graph<L: Language> {
     pub(crate) states: Vec<FrameState<L>>,
     pub(crate) loops: Vec<Loop>,
     pub(crate) hoisted: Vec<(V, Fs)>,
+    pub(crate) notes: BTreeMap<V, u32>,
     assumed: Vec<L::Assumption>,
     /// The words the function has on the stack.
     pub(crate) reserved: u32,
@@ -135,7 +137,7 @@ pub struct Graph<L: Language> {
 impl<L: Language> Default for Graph<L> {
     /// Only the entry block, 0.
     fn default() -> Self {
-        Self { insts: Vec::new(), blocks: vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new(), assumed: Vec::new(), reserved: 0 }
+        Self { insts: Vec::new(), blocks: vec![Block::default()], states: Vec::new(), loops: Vec::new(), hoisted: Vec::new(), notes: BTreeMap::new(), assumed: Vec::new(), reserved: 0 }
     }
 }
 
@@ -205,6 +207,25 @@ impl<L: Language> Graph<L> {
 
     pub fn state(&self, fs: Fs) -> &FrameState<L> {
         &self.states[fs as usize]
+    }
+
+    /// The states alone, for an embedder that needs nothing else of a graph it has compiled.
+    pub fn into_states(self) -> Vec<FrameState<L>> {
+        self.states
+    }
+
+    /// The node of the language that `v` is.
+    pub fn node_mut(&mut self, v: V) -> Option<&mut L::Node> {
+        match &mut self.insts[v as usize].op {
+            Op::Language(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Notes why the guard `v` goes back, for whoever looks at its exit ([`Exit::why`](crate::Exit::why)). Guards with the same state and the same note
+    /// share an exit.
+    pub fn note(&mut self, v: V, why: u32) {
+        self.notes.insert(v, why);
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = (B, &Block)> {
