@@ -1,7 +1,7 @@
 [package]
 name = "jellygas"
 description = "A speculative JIT engine for managed languages: a graph with frame states, its optimizer, machine code through mliruno, and the way back to the interpreter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # With the linking exception at the end of LICENSE, which SPDX has no name for
 license = "AGPL-3.0-only"
