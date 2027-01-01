@@ -121,9 +121,9 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "functable"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83a90ca6e9f6aed94368758df2c3d2a8424670ea001d281ffee1dd156279fb65"
+checksum = "416035df4db008f67a67971fe403e78521ad8dd0ecf0a97feade7e684ff06875"
 dependencies = [
  "functable-macros",
 ]
@@ -159,7 +159,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "jellygas"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "functable",
  "mliruno",
@@ -179,9 +179,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mlircontext"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dd71641ac8a747ef0d2f6ee65eeba859858aa29d75a9f13163f9d310067cdb9"
+checksum = "2a40e88fd5db003dff74531b1709a9ab792bdb98b0e7bfa9a2990a5ab749cc5b"
 dependencies = [
  "fixedbitset",
  "functable",
@@ -190,9 +190,9 @@ dependencies = [
 
 [[package]]
 name = "mlirformat"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0aea5dbe14366476695ed67ce3741be7d41c882cb380eba5a31539cbdefe1da"
+checksum = "d3fe5ba79c9982b4e43bab2ce70895196c7417b5acc136b883b12bb7b5c875a6"
 dependencies = [
  "functable",
  "mlircontext",
@@ -213,9 +213,9 @@ dependencies = [
 
 [[package]]
 name = "mlirpass"
-version = "0.21.0"
+version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14c499516d7102165bf1a9816f6333212e54374a95393b1cb0b296a1eab55072"
+checksum = "1b0d9dc6564fed41c9a9f8c1bee9d82986bed5ea17e50ddeb9407efc6bd4e95b"
 dependencies = [
  "functable",
  "libm",
@@ -227,9 +227,9 @@ dependencies = [
 
 [[package]]
 name = "mlirtarget"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "424223f96e29c8fc0d70eabae1c58bef050cd3f4103ab52c2f78e93d30d2659f"
+checksum = "dac01cbf31beb63b26c1d4a92c6bb01eaf5d7bcbb7c6c505afd940a71665cefd"
 dependencies = [
  "functable",
  "mlircontext",
@@ -238,9 +238,9 @@ dependencies = [
 
 [[package]]
 name = "mliruno"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3730490c230bdcacefceb754438e4a438be9db29fca02e6084257eed530fb8c"
+checksum = "be19c6b2cc2f79e6f801b185bcc3e428af6177aa87c5d39968d6e4827eb8b011"
 dependencies = [
  "clap",
  "functable",
