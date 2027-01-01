@@ -229,6 +229,20 @@ fn a_call_keeps_in_the_loop_only_what_reads_the_memory_it_writes() {
 }
 
 #[test]
+fn whether_there_is_room_is_asked_in_every_round_and_only_when_somebody_wants_to_know() {
+    for used in [true, false] {
+        let mut c = Counting::new();
+        let room = c.push(Op::Room, Rep::Bool);
+        let fs = state(&mut c.g, 5, &[c.i]);
+        if used {
+            c.push(Op::Check(room, true, fs), Rep::None);
+        }
+        let c = c.close();
+        assert_eq!((c.is_inside(room), c.is_outside(room)), (used, false));
+    }
+}
+
+#[test]
 fn a_call_nobody_needs_goes_unless_it_writes_or_throws() {
     for (written, throws, used, there) in [(Memory::NONE, false, false, false), (Memory::NONE, false, true, true), (Memory::NONE, true, false, true), (VALUES, false, false, true)] {
         let mut g: Graph<Toy> = Graph::default();

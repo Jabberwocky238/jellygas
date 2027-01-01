@@ -696,6 +696,57 @@ fn what_is_thrown_in_machine_code_below_reaches_the_code_above_unless_it_is_caug
 }
 
 #[test]
+fn there_is_room_from_the_floor_up() {
+    let mut g = G::default();
+    g.reserve(2);
+    let (at, room) = (g.push(0, Op::Reserved(0), Rep::I64), g.push(0, Op::Room, Rep::Bool));
+    let room = g.push(0, Op::Convert(Convert::Bits, room), Rep::I64);
+    // The address of words has its low bits clear
+    let both = g.push(0, Op::Binary(Binary::Or, at, room), Rep::I64);
+    g.push(0, Op::Return(both), Rep::None);
+    let mut code = Code::new(&g);
+    let mut frame = 0;
+    for (round, off) in [0, -8, -1, 0, 1, 8].into_iter().enumerate() {
+        code.cx.floor = if round == 0 { 0 } else { u64::wrapping_add_signed(frame, off) };
+        let x = code.run(0, 0);
+        if round == 0 {
+            frame = x & !1;
+        }
+        assert_eq!(x & !1, frame, "every round has its frame at the same place");
+        assert_eq!(x & 1 == 1, round == 0 || off <= 0, "{off} from the frame");
+    }
+    for (floor, room) in [(0, 1), (u64::MAX, 0)] {
+        code.cx.floor = floor;
+        assert_eq!(code.run(0, 0) & 1, room);
+    }
+}
+
+#[test]
+fn who_has_reserved_nothing_can_ask_for_room_and_goes_back_without_an_address() {
+    jellygas::native_fn! {
+        fn reserved(_: *mut Context, at: u64) -> u64 {
+            at
+        }
+    }
+    for words in [0, 1] {
+        let mut g = G::default();
+        g.reserve(words);
+        let a = g.push(0, Op::Param(1), Rep::I64);
+        let fs = state(&mut g, &[a]);
+        let room = g.push(0, Op::Room, Rep::Bool);
+        g.push(0, Op::Check(room, true, fs), Rep::None);
+        g.push(0, Op::Return(a), Rep::None);
+        let mut code = Code::new(&g);
+        let host = Host { resume: reserved as *const () as usize, first: code.installed.next_exit(), ..Code::host() };
+        let made = Isa::default().backend().compile(&g, "f", 3, &host).expect("code");
+        code.at = code.installed.install(made).expect("memory");
+        assert_eq!(code.run(7, 0), 7);
+        code.cx.floor = u64::MAX;
+        assert_eq!(code.run(7, 0) != 0, words != 0);
+    }
+}
+
+#[test]
 fn a_branch_both_ways_to_one_block_keeps_its_values_apart() {
     let mut g = G::default();
     let join = g.add_block();

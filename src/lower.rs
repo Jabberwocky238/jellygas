@@ -23,6 +23,9 @@ pub struct Context<T = ()> {
     /// Not 0 when machine code is not to go on after a call that may throw (`Op::Call`). What is called sets it last, and who takes it clears it: the one
     /// that goes on from the exit, or that called machine code and does not pass it on.
     pub thrown: u64,
+    /// The least address on the stack a frame may be at (`Op::Room`): what is called from there has to do with what is below. 0 when nobody asks. The
+    /// runtime sets it, and only while machine code waits for it.
+    pub floor: u64,
     /// What the runtime has for its own functions and nodes; near the start, where machine code gets at it with one instruction.
     pub own: T,
     /// What it had in its values then ([`Left::word`](crate::Left::word)).
@@ -37,7 +40,7 @@ impl<T> Context<T> {
     pub const AT: usize = offset_of!(Self, values);
 
     pub fn with(budget: i64, own: T) -> Self {
-        Self { budget, exit: 0, thrown: 0, own, values: [0; VALUES] }
+        Self { budget, exit: 0, thrown: 0, floor: 0, own, values: [0; VALUES] }
     }
 }
 
@@ -190,7 +193,8 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
     pub fn run(g: &'g Graph<L>, params: usize, host: &'g Host, mut out: Out<'c>) -> Lowering<(Out<'c>, Vec<Exit>)> {
         let params = out.function("f", params);
         let context = out.pointer(*params.first().ok_or("a function without a context")?);
-        let stack = (g.reserved > 0).then(|| out.stack(g.reserved));
+        let asks = g.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(g.inst(v).op, Op::Room));
+        let stack = (asks || g.reserved > 0).then(|| out.stack(g.reserved.max(1)));
         let mut me = Self {
             g,
             host,
@@ -357,8 +361,8 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         self.out.start(leave);
         self.aside.push(leave);
         let stack = match self.stack {
-            Some(at) => at,
-            None => self.int(Rep::I64, 0),
+            Some(at) if self.g.reserved > 0 => at,
+            _ => self.int(Rep::I64, 0),
         };
         let x = self.call(self.host.resume, &[stack]);
         self.out.ret(x);
@@ -586,6 +590,10 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                 let at = self.stack.filter(|_| *i < g.reserved).ok_or_else(|| format!("word {i} is not reserved"))?;
                 let i = self.int(Rep::I64, u64::from(*i) * 8);
                 self.out.add(at, i)
+            }
+            Op::Room => {
+                let (at, floor) = (self.stack.ok_or("no frame to ask about")?, self.field(offset_of!(Context, floor), false)?);
+                self.out.icmp(ICmpPredicate::Ule, floor, at)
             }
             Op::Poll(fs) => {
                 self.poll(*fs, v, laid)?;
