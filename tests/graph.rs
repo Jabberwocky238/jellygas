@@ -1,6 +1,6 @@
 //! A made-up language on the engine: the engine knows of it what `Language` says and nothing else.
 
-use jellygas::{Access, B, Binary, Compare, Effect, Frame, FrameState, Fs, Graph, Invalid, Language, Loop, Node, Op, Overflowing, Rep, Slot, V};
+use jellygas::{Access, B, Binary, Compare, Effect, Frame, FrameState, Fs, Graph, Invalid, Language, Loop, Memory, Node, Op, Overflowing, Rep, Slot, V};
 
 #[derive(Debug)]
 struct Toy;
@@ -38,8 +38,8 @@ impl Node for ToyNode {
     fn effect(&self) -> Effect {
         match self {
             ToyNode::IsInt(..) => Effect::Guard,
-            ToyNode::Has(..) => Effect::Look,
-            ToyNode::Print(_) => Effect::Write,
+            ToyNode::Has(..) => Effect::Look(SHAPES),
+            ToyNode::Print(_) => Effect::Write(Memory::ALL),
         }
     }
 }
@@ -51,8 +51,11 @@ impl Language for Toy {
     type Assumption = ();
 }
 
-const WORD: Access = Access { bytes: 8, signed: false, anywhere: false, lasting: false };
-const FIELD: Access = Access { bytes: 8, signed: false, anywhere: true, lasting: false };
+const WORD: Access = Access::WORD;
+const FIELD: Access = Access { anywhere: true, ..WORD };
+/// What fields an object has, and what is in them.
+const SHAPES: Memory = Memory::of(0);
+const VALUES: Memory = Memory::of(1);
 
 fn state(g: &mut Graph<Toy>, pc: u32, slots: &[V]) -> Fs {
     let slots = slots.iter().map(|&v| Slot::Value(v)).collect();
@@ -160,6 +163,55 @@ fn a_guard_that_looks_at_memory_leaves_the_loop_only_when_nothing_writes() {
         let c = c.close();
         assert_eq!((c.is_outside(guard), c.is_inside(guard)), (!writes, writes));
         assert_eq!(c.g.hoisted().len(), usize::from(!writes));
+    }
+}
+
+#[test]
+fn only_a_write_to_the_same_kind_of_memory_keeps_a_guard_and_a_load_in_the_loop() {
+    // The guard and the load read shapes
+    let run = |written: &[Memory]| {
+        let mut c = Counting::new();
+        let within = state(&mut c.g, 5, &[c.i, c.p]);
+        let guard = c.push(Op::Language(ToyNode::Has(c.p, within)), Rep::None);
+        let load = c.push(Op::Load(Access { memory: SHAPES, ..FIELD }, c.p, 8), Rep::I64);
+        for &memory in written {
+            c.push(Op::Store(Access { memory, ..WORD }, c.p, 16, load), Rep::None);
+        }
+        let read = state(&mut c.g, 6, &[c.i, load]);
+        c.push(Op::Poll(read), Rep::None);
+        let c = c.close();
+        assert_eq!((c.is_inside(guard), c.is_inside(load)), (!c.is_outside(guard), !c.is_outside(load)));
+        assert_eq!(c.is_outside(guard), c.is_outside(load));
+        c.is_outside(guard)
+    };
+    assert!(run(&[]), "to ask whether to go on writes nothing");
+    assert!(run(&[VALUES]));
+    assert!(run(&[VALUES, Memory::of(31)]));
+    assert!(!run(&[SHAPES]));
+    assert!(!run(&[VALUES, SHAPES]), "one of the writes is enough");
+    assert!(!run(&[VALUES.and(SHAPES)]));
+    assert!(!run(&[Memory::ALL]));
+    assert!(!run(&[Memory::of(32)]), "it shares the kind of shapes");
+}
+
+#[test]
+fn a_load_of_several_kinds_stays_for_a_write_to_one() {
+    for (written, outside) in [(SHAPES, false), (VALUES, false), (Memory::of(2), true)] {
+        let mut c = Counting::new();
+        let load = c.push(Op::Load(Access { memory: SHAPES.and(VALUES), ..FIELD }, c.p, 8), Rep::I64);
+        c.push(Op::Store(Access { memory: written, ..WORD }, c.p, 16, load), Rep::None);
+        assert_eq!(c.close().is_outside(load), outside, "{written:?}");
+    }
+}
+
+#[test]
+fn nothing_is_stored_where_nothing_writes() {
+    for (memory, right) in [(Memory::NONE, false), (VALUES, true)] {
+        let mut g: Graph<Toy> = Graph::default();
+        let p = g.push(0, Op::Param(0), Rep::I64);
+        let store = g.push(0, Op::Store(Access { memory, ..WORD }, p, 0, p), Rep::None);
+        g.push(0, Op::Return(p), Rep::None);
+        assert_eq!(g.verify(), if right { Ok(()) } else { Err(Invalid::Nowhere(store)) });
     }
 }
 

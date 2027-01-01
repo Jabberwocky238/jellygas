@@ -65,7 +65,7 @@ pub use frame::Frame;
 pub use graph::{Block, FrameState, Graph, Inst, Language, Loop, Object, Slot};
 pub use lower::{Context, Exit, Host};
 pub use native::{Backend, Compiled, Isa};
-pub use op::{Access, B, Binary, Compare, Convert, Effect, Fs, Node, Op, Overflowing, Rep, Unary, V};
+pub use op::{Access, B, Binary, Compare, Convert, Effect, Fs, Memory, Node, Op, Overflowing, Rep, Unary, V};
 pub use plain::{Belief, Is, Known, Plain, PlainFunction};
 pub use program::{Numbers, Program, same};
 pub use source::{Fact, Flow, Inlining, Source, Step};

@@ -8,7 +8,7 @@
 
 ```
 j8（语言层）                    bytecode：自己的字节码 .j8s / .j8c
-JS、wasm 语义，还没接入          独立测试用，已接入
+JS、wasm 语义，已接入            独立测试用，已接入
         │                              │
         └──────────────┬───────────────┘
                        │  实现 trait：Language / Source / Layout / Interpreter

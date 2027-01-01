@@ -1,7 +1,7 @@
 //! Whether a graph is one.
 
 use crate::graph::{Graph, Language};
-use crate::op::{B, Op, V};
+use crate::op::{Access, B, Memory, Op, V};
 use crate::order::Order;
 
 /// What is wrong with a graph, and at which instruction or block.
@@ -15,6 +15,8 @@ pub enum Invalid {
     Phi(V),
     /// The instruction, or its frame state, reads a value that is not there yet on some way to it.
     Undefined(V, V),
+    /// The store is to memory nothing writes to.
+    Nowhere(V),
 }
 
 impl<L: Language> Graph<L> {
@@ -39,6 +41,9 @@ impl<L: Language> Graph<L> {
                     }
                 } else {
                     phis = false;
+                    if matches!(op, Op::Store(Access { memory: Memory::NONE, .. }, ..)) {
+                        return Err(Invalid::Nowhere(v));
+                    }
                     // A block comes after what dominates it, so what is not done yet does not
                     let mut bad = None;
                     let mut read = |x: V| {

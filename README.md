@@ -2,13 +2,13 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A speculative JIT engine for managed languages. Its first user is to be [j8](https://github.com/0x00-Community/j8) (JS and WebAssembly).
+A speculative JIT engine for managed languages. Its first user is [j8](https://github.com/0x00-Community/j8) (JS and WebAssembly).
 
 ## Architecture
 
 ```
 j8 (the language)               bytecode: the engine's own, .j8s / .j8c
-JS and wasm, not connected yet  for testing on its own, connected
+JS and wasm, connected          for testing on its own, connected
         │                              │
         └──────────────┬───────────────┘
                        │  implement the traits Language / Source / Layout / Interpreter

@@ -105,6 +105,35 @@ pub enum Convert {
     Float,
 }
 
+/// Kinds of memory, which the language tells apart: what is written of one kind leaves what is read of another as it was.
+///
+/// There are 32. A language with more, say one for each slot of an object, has several share one: that is safe as long as it names a place the same way
+/// wherever it is read or written. Less is moved then, and nothing wrongly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory(u32);
+
+impl Memory {
+    pub const NONE: Self = Self(0);
+    /// Also what is of no kind the language has a number for.
+    pub const ALL: Self = Self(u32::MAX);
+
+    /// The kind with this number; numbers that are the same modulo 32 share one.
+    pub const fn of(kind: u32) -> Self {
+        Self(1 << (kind % u32::BITS))
+    }
+
+    /// What is of a kind in either.
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether some kind is in both.
+    pub const fn meets(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
 /// A memory access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Access {
@@ -113,13 +142,14 @@ pub struct Access {
     pub signed: bool,
     /// A load may be made wherever its address is at hand, also ahead of the checks and branches it comes after.
     pub anywhere: bool,
-    /// Nothing writes there as long as the code runs, so that a load that may be made anywhere is no more than a calculation.
-    pub lasting: bool,
+    /// What it may be of. Nothing writes to `Memory::NONE` as long as the code runs, so that a load there that may be made anywhere is no more than a
+    /// calculation; a store is never there.
+    pub memory: Memory,
 }
 
 impl Access {
-    /// A word of 8 bytes.
-    pub const WORD: Self = Self { bytes: 8, signed: false, anywhere: false, lasting: false };
+    /// A word of 8 bytes, in any memory.
+    pub const WORD: Self = Self { bytes: 8, signed: false, anywhere: false, memory: Memory::ALL };
 }
 
 /// What an operation does besides giving a value, and so what may be done with it.
@@ -127,16 +157,16 @@ impl Access {
 pub enum Effect {
     /// Nothing: it depends on its operands alone and can be anywhere.
     Pure,
-    /// It reads memory, and can be anywhere no write is passed.
-    Read,
+    /// It reads this memory, and can be anywhere no write to it is passed.
+    Read(Memory),
     /// Nothing, but only what comes before it makes it safe. It goes when nobody uses its value.
     Fixed,
     /// It looks at its operands alone and may go back to the interpreter: it can be earlier, with an earlier state.
     Guard,
-    /// A guard that also looks at memory: it can be earlier where no write is passed.
-    Look,
-    /// Anything else.
-    Write,
+    /// A guard that also looks at this memory: it can be earlier where no write to it is passed.
+    Look(Memory),
+    /// Anything else. It stays where it is, and may write to this memory and no other.
+    Write(Memory),
 }
 
 /// An operation only the language knows.
@@ -154,7 +184,7 @@ pub trait Node {
     fn set_frame_state(&mut self, _to: Fs) {}
 
     fn effect(&self) -> Effect {
-        Effect::Write
+        Effect::Write(Memory::ALL)
     }
 
     /// What a frame state may have in its stead when nothing but states reads it: the runtime makes the same of that, of the type that has.
@@ -278,19 +308,15 @@ impl<N: Node> Op<N> {
 
     pub fn effect(&self) -> Effect {
         match self {
-            Op::Bits(_) | Op::Reserved(_) | Op::Unary(..) | Op::Compare(..) | Op::Convert(..) | Op::Select(..) => Effect::Pure,
+            Op::Bits(_) | Op::Reserved(_) | Op::Unary(..) | Op::Compare(..) | Op::Convert(..) | Op::Select(..) | Op::Load(Access { anywhere: true, memory: Memory::NONE, .. }, ..) => Effect::Pure,
             Op::Binary(op, ..) if !matches!(op, Binary::Div | Binary::DivU | Binary::Rem | Binary::RemU) => Effect::Pure,
-            Op::Load(Access { anywhere: true, lasting, .. }, ..) => {
-                if *lasting {
-                    Effect::Pure
-                } else {
-                    Effect::Read
-                }
-            }
+            Op::Load(Access { anywhere: true, memory, .. }, ..) => Effect::Read(*memory),
             Op::Binary(..) | Op::Load(..) | Op::Param(_) | Op::Phi(_) => Effect::Fixed,
             Op::Overflowing(..) | Op::Check(..) => Effect::Guard,
             Op::Language(n) => n.effect(),
-            Op::Store(..) | Op::Call(..) | Op::Charge(_) | Op::Budget | Op::Poll(_) | Op::Jump(_) | Op::Branch(..) | Op::Return(_) | Op::Deopt(_) => Effect::Write,
+            Op::Store(access, ..) => Effect::Write(access.memory),
+            Op::Call(..) => Effect::Write(Memory::ALL),
+            Op::Charge(_) | Op::Budget | Op::Poll(_) | Op::Jump(_) | Op::Branch(..) | Op::Return(_) | Op::Deopt(_) => Effect::Write(Memory::NONE),
         }
     }
 }

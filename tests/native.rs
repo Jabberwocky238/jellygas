@@ -5,7 +5,7 @@
 use core::cell::RefCell;
 
 use jellygas::{
-    Access, B, Backend, Binary, Code as Installed, Compare, Context, Convert, Effect, Frame, FrameState, Fs, Graph, Host, Isa, Language, Left, Loop, Node, Op, Overflowing, Rep, Slot, Unary, V,
+    Access, B, Backend, Binary, Code as Installed, Compare, Context, Convert, Effect, Frame, FrameState, Fs, Graph, Host, Isa, Language, Left, Loop, Memory, Node, Op, Overflowing, Rep, Slot, Unary, V,
 };
 
 #[derive(Debug)]
@@ -47,7 +47,7 @@ impl Node for ToyNode {
     }
 
     fn effect(&self) -> Effect {
-        if let ToyNode::Twice(_) = self { Effect::Pure } else { Effect::Write }
+        if let ToyNode::Twice(_) = self { Effect::Pure } else { Effect::Write(Memory::ALL) }
     }
 
     fn saved(&self) -> Option<V> {
@@ -462,7 +462,7 @@ fn memory_of_every_width() {
     let at = cells.as_mut_ptr() as u64;
     for (bytes, rep) in [(1, Rep::I32), (2, Rep::I32), (4, Rep::I32), (1, Rep::I64), (2, Rep::I64), (4, Rep::I64), (8, Rep::I64), (4, Rep::F32), (8, Rep::F64), (8, Rep::Word), (1, Rep::Bool)] {
         for signed in [false, true] {
-            let access = Access { bytes, signed, anywhere: false, lasting: false };
+            let access = Access { bytes, signed, ..Access::WORD };
             let mut g = G::default();
             let (p, x) = (g.push(0, Op::Param(1), Rep::I64), g.push(0, Op::Param(2), rep));
             g.push(0, Op::Store(access, p, 8, x), Rep::None);
@@ -812,9 +812,9 @@ fn an_exit_saves_what_stands_for_a_value_only_when_nothing_else_reads_that() {
 #[test]
 fn the_runtimes_own_fields_come_before_the_values_and_code_has_an_address_of_its_own() {
     const OWN: i32 = core::mem::offset_of!(Context<[u64; 3]>, own) as i32;
-    let access = Access { anywhere: true, lasting: true, ..Access::WORD };
+    let access = Access { anywhere: true, memory: Memory::NONE, ..Access::WORD };
     assert_eq!(Op::<ToyNode>::Load(access, 0, OWN).effect(), Effect::Pure);
-    assert_eq!(Op::<ToyNode>::Load(Access { lasting: false, ..access }, 0, OWN).effect(), Effect::Read);
+    assert_eq!(Op::<ToyNode>::Load(Access { memory: Memory::of(3), ..access }, 0, OWN).effect(), Effect::Read(Memory::of(3)));
     assert_eq!(Op::<ToyNode>::Load(Access { anywhere: false, ..access }, 0, OWN).effect(), Effect::Fixed);
     let made = |first: u64, at: i32| {
         let mut g = G::default();

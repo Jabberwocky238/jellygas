@@ -1,7 +1,7 @@
 //! The optimizer.
 
 use crate::graph::{Graph, Language, Loop};
-use crate::op::{B, Effect, Op, V};
+use crate::op::{B, Effect, Memory, Op, V};
 use crate::order::Order;
 
 impl<L: Language> Graph<L> {
@@ -84,9 +84,9 @@ impl<L: Language> Graph<L> {
 
     fn hoist_from(&mut self, order: &Order, l: Loop, body: &[bool]) {
         let inside: Vec<B> = order.blocks.iter().copied().filter(|&b| body[b as usize]).collect();
-        let writes = inside.iter().flat_map(|&b| &self.blocks[b as usize].insts).any(|&v| {
-            let op = &self.insts[v as usize].op;
-            op.effect() == Effect::Write && !op.is_terminator() && !matches!(op, Op::Charge(_) | Op::Budget | Op::Poll(_))
+        let written = inside.iter().flat_map(|&b| &self.blocks[b as usize].insts).fold(Memory::NONE, |all, &v| match self.insts[v as usize].op.effect() {
+            Effect::Write(memory) => all.and(memory),
+            _ => all,
         });
         // What is in only some rounds stays: a guard must not fail for a round that would not have come to it
         let always: Vec<B> = inside.into_iter().filter(|&b| self.latches(order, &l).all(|p| order.dominates(b, p))).collect();
@@ -96,8 +96,8 @@ impl<L: Language> Graph<L> {
                 let op = &self.insts[v as usize].op;
                 let mut same = match op.effect() {
                     Effect::Pure | Effect::Guard => true,
-                    Effect::Read | Effect::Look => !writes,
-                    Effect::Fixed | Effect::Write => false,
+                    Effect::Read(memory) | Effect::Look(memory) => !memory.meets(written),
+                    Effect::Fixed | Effect::Write(_) => false,
                 };
                 op.operands(|x| same &= !body[self.insts[x as usize].block as usize]);
                 if !same {
@@ -125,7 +125,7 @@ impl<L: Language> Graph<L> {
         let mut work: Vec<V> = Vec::new();
         for (b, block) in (0..).zip(&mut self.blocks) {
             if order.reaches(b) {
-                work.extend(block.insts.iter().filter(|&&v| matches!(self.insts[v as usize].op.effect(), Effect::Guard | Effect::Look | Effect::Write)));
+                work.extend(block.insts.iter().filter(|&&v| matches!(self.insts[v as usize].op.effect(), Effect::Guard | Effect::Look(_) | Effect::Write(_))));
             } else {
                 block.insts.clear();
             }
