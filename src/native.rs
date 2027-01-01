@@ -8,7 +8,7 @@ use mliruno::format::dialects::builtin::{BuiltinDialect, ModuleOp};
 use mliruno::format::dialects::func::{FuncDialect, FuncOp};
 use mliruno::format::dialects::llvm::LlvmDialect;
 use mliruno::format::{Dialect, Dialects};
-use mliruno::pass::{Behaviors, Canonicalize, CommonSubexpressionElimination, LoopHoist, P64, PassManager};
+use mliruno::pass::{Behaviors, CommonSubexpressionElimination, LoopHoist, P64, PassManager};
 use mliruno::target::CodeBlock;
 
 use crate::graph::{Graph, Language};
@@ -57,7 +57,8 @@ impl Default for Isa {
 
 impl Isa {
     pub fn backend(&self) -> Backend {
-        let pipeline = PassManager::new().add(Canonicalize::new()).add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new()).add(Canonicalize::new());
+        // No `Canonicalize`: the graph is small already, and it takes a tenth of the time without making the code any faster
+        let pipeline = PassManager::new().add(CommonSubexpressionElimination::new()).add(LoopHoist::<P64>::new());
         #[cfg(target_arch = "aarch64")]
         let pipeline = pipeline.add(mliruno::pass::LlvmToAarch64::new()).add(mliruno::pass::Aarch64RegAlloc::new());
         #[cfg(target_arch = "x86_64")]
