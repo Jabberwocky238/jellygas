@@ -681,6 +681,30 @@ fn a_call_that_throws_goes_back_with_its_state_and_another_goes_on() {
 }
 
 #[test]
+fn a_call_a_node_becomes_says_why_it_goes_back() {
+    for why in [Some(9), None] {
+        let mut g = G::default();
+        let a = g.push(0, Op::Param(1), Rep::I64);
+        let fs = state(&mut g, &[a]);
+        let x = g.push(0, Op::Language(ToyNode::Untag(a, fs)), Rep::I64);
+        g.push(0, Op::Return(x), Rep::None);
+        g.expand(|n, c| {
+            let ToyNode::Untag(a, fs) = *n else { return None };
+            let (cx, f) = (c.push(Op::Param(0), Rep::I64), c.push(Op::Bits(odd_throws as *const () as u64), Rep::I64));
+            let call = c.push(Op::Call(f, vec![cx, a], Memory::ALL, Some(fs)), Rep::I64);
+            if let Some(why) = why {
+                c.note(call, why);
+            }
+            Some(call)
+        });
+        let mut code = Code::new(&g);
+        assert_eq!(code.run(4, 0), 40);
+        assert_eq!((code.run(7, 0), code.exit().exit.why), (RESUMED, why.unwrap_or(0)));
+        assert_eq!(code.left(&g).1, [Some((7, Rep::I64))]);
+    }
+}
+
+#[test]
 fn what_is_thrown_in_machine_code_below_reaches_the_code_above_unless_it_is_caught_between() {
     let inner = Code::new(&calling(odd_throws as *const () as u64, &[1], true).0);
     let (g, call) = calling(nested as *const () as u64, &[2, 1], true);

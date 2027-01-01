@@ -36,6 +36,11 @@ impl<L: Language> Cursor<'_, L> {
     /// Goes back to the interpreter with `state` unless `c` is `want`; `why` is for who looks at the exit ([`Graph::note`]).
     pub fn check(&mut self, c: V, want: bool, state: Fs, why: u32) {
         let v = self.push(Op::Check(c, want, state), Rep::None);
+        self.note(v, why);
+    }
+
+    /// Notes why the guard `v`, also a call that may throw, goes back ([`Graph::note`]).
+    pub fn note(&mut self, v: V, why: u32) {
         self.g.note(v, why);
     }
 
