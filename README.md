@@ -137,7 +137,7 @@ Fusing a comparison with the jump after it was tried: some programs got a tenth 
 - [x] Invalidation of machine code, compiling again after repeated exits, compiling in the background
 - [ ] Moving j8 to this engine and deleting `j8ir`
 
-Why safepoints, throws, stack checks and exits are one thing, and the interface that is to follow from it: [checkpoints](docs/checkpoints.zh-CN.md) (a design, in Chinese; not implemented).
+Why safepoints, throws, stack checks and exits are one thing, and how to write those of a language: [checkpoints](docs/checkpoints.zh-CN.md) (in Chinese).
 
 ## From bytecode to machine code
 
