@@ -7,7 +7,7 @@ use crate::eval;
 use crate::graph::Language;
 use crate::heap::Heap;
 use crate::isa::{Insn, Kind};
-use crate::op::{Access, Binary, Compare, Convert, Effect, Fs, Node, Op, Overflowing, Rep, V};
+use crate::op::{Access, Binary, Compare, Convert, Effect, Fs, Memory, Node, Op, Overflowing, Rep, V};
 use crate::program::Program;
 use crate::source::{Fact, Flow, Source, Step};
 
@@ -302,7 +302,7 @@ impl<'m> Source for PlainFunction<'m> {
 
     fn make(&self, h: &mut Cursor<'_, 'm>, &record: &u32, fields: &[V]) -> Result<V, String> {
         let words = [Heap::MAKE as *const () as u64, self.program.heap().address() as u64, record.into(), fields.len() as u64].map(|x| h.push(Op::Bits(x), Rep::I64));
-        let o = h.push(Op::Call(words[0], words[1..].to_vec()), Rep::Word);
+        let o = h.push(Op::Call(words[0], words[1..].to_vec(), Memory::ALL, None), Rep::Word);
         for (i, &v) in fields.iter().enumerate() {
             // They start as 0
             if !matches!(h.graph().inst(v).op, Op::Bits(0)) {

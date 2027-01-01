@@ -145,6 +145,7 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 
 机器码是 C 调用约定的函数（x86-64 Windows 上是 System V 约定；对得上的函数和指针用 `native_fn!` 声明）：参数和返回值都是 64 位字，第一个参数是 `Context` 的地址。守卫不成立时，它把帧状态要用的值写进
 `Context::values`、出口编号写进 `Context::exit`，再调 `Host::resume`；解释器接着跑出来的结果就是这个函数的返回值，调用者不用区分。
+可能抛出的调用（带帧状态的 `Op::Call`）也是这样一个守卫：调用之后 `Context::thrown` 不是 0 就不成立。
 
 ## 自己的字节码
 

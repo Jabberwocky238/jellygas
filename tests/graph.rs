@@ -216,6 +216,43 @@ fn nothing_is_stored_where_nothing_writes() {
 }
 
 #[test]
+fn a_call_keeps_in_the_loop_only_what_reads_the_memory_it_writes() {
+    for (written, throws, outside) in [(VALUES, false, true), (VALUES, true, true), (Memory::NONE, true, true), (SHAPES, false, false), (Memory::ALL, true, false)] {
+        let mut c = Counting::new();
+        let within = state(&mut c.g, 5, &[c.i, c.p]);
+        let guard = c.push(Op::Language(ToyNode::Has(c.p, within)), Rep::None);
+        let call = c.push(Op::Call(c.p, vec![c.p], written, throws.then_some(within)), Rep::I64);
+        let c = c.close();
+        assert_eq!((c.is_outside(guard), c.is_inside(call)), (outside, true), "{written:?} {throws}");
+        assert_eq!(c.g.inst(call).op.frame_state(), throws.then_some(within));
+    }
+}
+
+#[test]
+fn a_call_nobody_needs_goes_unless_it_writes_or_throws() {
+    for (written, throws, used, there) in [(Memory::NONE, false, false, false), (Memory::NONE, false, true, true), (Memory::NONE, true, false, true), (VALUES, false, false, true)] {
+        let mut g: Graph<Toy> = Graph::default();
+        let p = g.push(0, Op::Param(0), Rep::I64);
+        let fs = state(&mut g, 0, &[p]);
+        let call = g.push(0, Op::Call(p, vec![p], written, throws.then_some(fs)), Rep::I64);
+        g.push(0, Op::Return(if used { call } else { p }), Rep::None);
+        g.optimize();
+        assert_eq!(g.block(0).insts().contains(&call), there, "{written:?} {throws} {used}");
+    }
+}
+
+#[test]
+fn the_state_of_a_call_cannot_read_what_it_gives() {
+    let mut g: Graph<Toy> = Graph::default();
+    let p = g.push(0, Op::Param(0), Rep::I64);
+    let call = 1;
+    let fs = state(&mut g, 0, &[call]);
+    assert_eq!(g.push(0, Op::Call(p, Vec::new(), Memory::ALL, Some(fs)), Rep::I64), call);
+    g.push(0, Op::Return(p), Rep::None);
+    assert_eq!(g.verify(), Err(Invalid::Undefined(call, call)));
+}
+
+#[test]
 fn a_division_stays_behind_its_check() {
     let mut c = Counting::new();
     let d = c.push(Op::Binary(Binary::Div, 0, 0), Rep::I32);

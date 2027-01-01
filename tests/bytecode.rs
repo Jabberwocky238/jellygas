@@ -182,6 +182,56 @@ fn what_a_fixture_says_is_what_it_gives_interpreted_and_compiled() {
     }
 }
 
+/// `dive` calls itself so deep that it is not all in one graph, and throws at the bottom what is below 0; `around` catches that and dives again.
+const DIVES: &str = "\
+dive:
+  li i64 r2, 0
+  br lt i64 r2, r0, .on
+  br lt i64 r1, r2, .bad
+  ret i64 r1
+.bad:
+  throw r1
+.on:
+  li i64 r3, 1
+  sub i64 r4, r0, r3
+  mv i64 r5, r1
+  call i64 r4, dive, 4
+  add i64 r4, r4, r3
+  ret i64 r4
+
+around:
+  li i64 r2, 0
+  catch .from, .to, .caught, r2
+.from:
+  call i64 r2, dive, 0
+.to:
+.caught:
+  li i64 r1, 5
+  call i64 r3, dive, 0
+  add i64 r2, r2, r3
+  ret i64 r2
+";
+
+#[test]
+fn what_is_thrown_goes_through_machine_code_that_called_machine_code_and_nothing_is_left_of_it() {
+    let module = Module::parse(DIVES).expect("a module");
+    let backend = Isa::default().backend();
+    let bad = (-3i64).cast_unsigned();
+    for by in EVERY {
+        let mut m = machine(&SingleThreadExecutor, &module, by, &backend, "dives");
+        for _ in 0..3 {
+            let before = m.exits();
+            assert_eq!(m.run(0, &[9, bad], i64::MAX).map_err(|t| t.to_string()), Err("thrown -3".into()), "{by:?}");
+            if by == By::MachineCode {
+                assert!(m.exits() - before > 2, "several went back, one in the other: {}", m.exits() - before);
+            }
+            assert_eq!(m.run(0, &[9, 2], i64::MAX), Ok(11), "{by:?}");
+            assert_eq!(m.run(1, &[9, bad], i64::MAX), Ok(11), "{by:?}: -3 is caught, and 14 comes after");
+            assert_eq!(m.run(1, &[9, 2], i64::MAX), Ok(25), "{by:?}");
+        }
+    }
+}
+
 #[test]
 fn a_machine_runs_again_after_a_trap() {
     let module = Module::parse("f:\n  li i32 r1, 6\n  div i32 r1, r1, r0\n  ret i32 r1\n").expect("a module");

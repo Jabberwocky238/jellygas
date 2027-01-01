@@ -94,6 +94,26 @@ jellygas::native_fn! {
     }
 }
 
+// Ten times the word; throws for an odd one.
+jellygas::native_fn! {
+    fn odd_throws(cx: *mut Context, x: u64) -> u64 {
+        unsafe { (*cx).thrown = x & 1 };
+        x * 10
+    }
+}
+
+// Runs the machine code at an address with the word, and catches what comes out of it when that has the bit 2.
+jellygas::native_fn! {
+    fn nested(cx: *mut Context, at: u64, x: u64) -> u64 {
+        let f: jellygas::native_fn!(fn(*mut Context, u64, u64) -> u64) = unsafe { core::mem::transmute(at as usize as *const u8) };
+        let gives = f(cx, x, 0);
+        if x & 2 != 0 {
+            unsafe { (*cx).thrown = 0 };
+        }
+        gives
+    }
+}
+
 struct Code {
     cx: Box<Context>,
     installed: Installed,
@@ -586,7 +606,7 @@ fn expand_toy(g: &mut G) {
                 },
                 |c| {
                     let f = c.push(Op::Bits(slow_sum as *const () as u64), Rep::I64);
-                    Some(c.push(Op::Call(f, vec![a, b]), Rep::Word))
+                    Some(c.push(Op::Call(f, vec![a, b], Memory::ALL, None), Rep::Word))
                 },
             )
         }
@@ -625,6 +645,54 @@ fn nodes_of_the_language_become_the_engines_also_where_a_block_is_split() {
     assert_eq!(code.run(2, 4), RESUMED);
     let first = slow_sum(2, 4);
     assert_eq!(code.left(&g).1, [Some((slow_sum(first, first), Rep::Word))]);
+}
+
+/// One more than what the function gives for the context and these parameters; the call may throw, or nobody asks whether it has.
+fn calling(f: u64, params: &[u32], asks: bool) -> (G, V) {
+    let mut g = G::default();
+    let cx = g.push(0, Op::Param(0), Rep::I64);
+    let args: Vec<V> = params.iter().map(|&i| g.push(0, Op::Param(i), Rep::I64)).collect();
+    let fs = state(&mut g, &args);
+    let f = g.push(0, Op::Bits(f), Rep::I64);
+    let call = g.push(0, Op::Call(f, [&[cx], &args[..]].concat(), Memory::ALL, asks.then_some(fs)), Rep::I64);
+    g.note(call, 5);
+    let one = g.push(0, Op::Bits(1), Rep::I64);
+    let sum = g.push(0, Op::Binary(Binary::Add, call, one), Rep::I64);
+    g.push(0, Op::Return(sum), Rep::None);
+    g.verify().expect("a graph");
+    (g, call)
+}
+
+#[test]
+fn a_call_that_throws_goes_back_with_its_state_and_another_goes_on() {
+    let (g, call) = calling(odd_throws as *const () as u64, &[1], true);
+    let mut code = Code::new(&g);
+    for x in [4, 7, 8, 9] {
+        let gives = code.run(x, 0);
+        if x % 2 == 0 {
+            assert_eq!((gives, code.cx.thrown), (10 * x + 1, 0));
+        } else {
+            assert_eq!((gives, code.cx.thrown), (RESUMED, 1), "who goes on finds it");
+            assert_eq!((code.left(&g), code.exit().exit.why), ((call, vec![Some((x, Rep::I64))]), 5));
+        }
+    }
+    let mut code = Code::new(&calling(odd_throws as *const () as u64, &[1], false).0);
+    assert_eq!(code.run(7, 0), 71, "without a state it is not looked at");
+}
+
+#[test]
+fn what_is_thrown_in_machine_code_below_reaches_the_code_above_unless_it_is_caught_between() {
+    let inner = Code::new(&calling(odd_throws as *const () as u64, &[1], true).0);
+    let (g, call) = calling(nested as *const () as u64, &[2, 1], true);
+    let mut code = Code::new(&g);
+    let at = inner.at as usize as u64;
+    // Again after each: nothing is left of it
+    for _ in 0..2 {
+        assert_eq!((code.run(4, at), code.cx.thrown), (42, 0), "nothing is thrown");
+        assert_eq!((code.run(3, at), code.cx.thrown), (RESUMED + 1, 0), "the inner code goes back, and the outer goes on");
+        assert_eq!((code.run(5, at), code.cx.thrown), (RESUMED, 1), "both go back");
+        assert_eq!(code.left(&g), (call, vec![Some((at, Rep::I64)), Some((5, Rep::I64))]));
+    }
 }
 
 #[test]
@@ -708,7 +776,7 @@ fn attempt(g: &mut G) {
             },
             |c| {
                 let f = c.push(Op::Bits(slow_sum as *const () as u64), Rep::I64);
-                Some(c.push(Op::Call(f, vec![a, b]), Rep::I64))
+                Some(c.push(Op::Call(f, vec![a, b], Memory::ALL, None), Rep::I64))
             },
         )
     });

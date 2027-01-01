@@ -20,6 +20,9 @@ pub struct Context<T = ()> {
     pub budget: i64,
     /// The exit machine code left by last: `Host::first` and its index.
     pub exit: u64,
+    /// Not 0 when machine code is not to go on after a call that may throw (`Op::Call`). What is called sets it last, and who takes it clears it: the one
+    /// that goes on from the exit, or that called machine code and does not pass it on.
+    pub thrown: u64,
     /// What the runtime has for its own functions and nodes; near the start, where machine code gets at it with one instruction.
     pub own: T,
     /// What it had in its values then ([`Left::word`](crate::Left::word)).
@@ -34,7 +37,7 @@ impl<T> Context<T> {
     pub const AT: usize = offset_of!(Self, values);
 
     pub fn with(budget: i64, own: T) -> Self {
-        Self { budget, exit: 0, own, values: [0; VALUES] }
+        Self { budget, exit: 0, thrown: 0, own, values: [0; VALUES] }
     }
 }
 
@@ -559,10 +562,16 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
                 self.unless(c, *want, exit, laid);
                 return Ok(None);
             }
-            Op::Call(f, args) => {
+            Op::Call(f, args, _, fs) => {
                 let f = self.address(*f, 0)?;
                 let args = args.iter().map(|&x| self.word(x)).collect::<Lowering<Vec<_>>>()?;
                 let x = self.out.call(f, &args);
+                if let Some(fs) = fs {
+                    let (thrown, zero) = (self.field(offset_of!(Context, thrown), false)?, self.int(Rep::I64, 0));
+                    let fine = self.out.icmp(ICmpPredicate::Eq, thrown, zero);
+                    let exit = self.exit(*fs, v);
+                    self.unless(fine, true, exit, laid);
+                }
                 if rep == Rep::None {
                     return Ok(None);
                 }

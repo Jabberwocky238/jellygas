@@ -224,8 +224,10 @@ pub enum Op<N> {
     Store(Access, V, i32, V),
     /// Goes back to the interpreter unless the value is as told.
     Check(V, bool, Fs),
-    /// Calls the machine code at an address.
-    Call(V, Vec<V>),
+    /// Calls the machine code at an address, which writes to this memory and no other. Where there is a state it may throw: the code goes back with that when
+    /// [`Context::thrown`](crate::Context::thrown) is not 0 afterwards. The state cannot read what the call gives. A call that neither writes nor throws
+    /// goes when nobody uses its value.
+    Call(V, Vec<V>, Memory, Option<Fs>),
     /// Takes the price of this many instructions of the interpreter from the budget.
     Charge(u32),
     /// What is left of it: read anew each time, as somebody else may set it.
@@ -258,7 +260,7 @@ macro_rules! operands {
                 $f(a);
                 $f(b);
             }
-            Op::Call(code, args) => {
+            Op::Call(code, args, ..) => {
                 $f(code);
                 args.into_iter().for_each(&mut $f);
             }
@@ -280,6 +282,7 @@ impl<N: Node> Op<N> {
     pub fn frame_state(&self) -> Option<Fs> {
         match self {
             Op::Overflowing(.., fs) | Op::Check(.., fs) | Op::Poll(fs) | Op::Deopt(fs) => Some(*fs),
+            Op::Call(.., fs) => *fs,
             Op::Language(n) => n.frame_state(),
             _ => None,
         }
@@ -287,7 +290,7 @@ impl<N: Node> Op<N> {
 
     pub(crate) fn set_frame_state(&mut self, to: Fs) {
         match self {
-            Op::Overflowing(.., fs) | Op::Check(.., fs) | Op::Poll(fs) | Op::Deopt(fs) => *fs = to,
+            Op::Overflowing(.., fs) | Op::Check(.., fs) | Op::Poll(fs) | Op::Deopt(fs) | Op::Call(.., Some(fs)) => *fs = to,
             Op::Language(n) => n.set_frame_state(to),
             _ => {}
         }
@@ -311,11 +314,11 @@ impl<N: Node> Op<N> {
             Op::Bits(_) | Op::Reserved(_) | Op::Unary(..) | Op::Compare(..) | Op::Convert(..) | Op::Select(..) | Op::Load(Access { anywhere: true, memory: Memory::NONE, .. }, ..) => Effect::Pure,
             Op::Binary(op, ..) if !matches!(op, Binary::Div | Binary::DivU | Binary::Rem | Binary::RemU) => Effect::Pure,
             Op::Load(Access { anywhere: true, memory, .. }, ..) => Effect::Read(*memory),
-            Op::Binary(..) | Op::Load(..) | Op::Param(_) | Op::Phi(_) => Effect::Fixed,
+            Op::Binary(..) | Op::Load(..) | Op::Param(_) | Op::Phi(_) | Op::Call(.., Memory::NONE, None) => Effect::Fixed,
             Op::Overflowing(..) | Op::Check(..) => Effect::Guard,
             Op::Language(n) => n.effect(),
             Op::Store(access, ..) => Effect::Write(access.memory),
-            Op::Call(..) => Effect::Write(Memory::ALL),
+            Op::Call(.., memory, _) => Effect::Write(*memory),
             Op::Charge(_) | Op::Budget | Op::Poll(_) | Op::Jump(_) | Op::Branch(..) | Op::Return(_) | Op::Deopt(_) => Effect::Write(Memory::NONE),
         }
     }

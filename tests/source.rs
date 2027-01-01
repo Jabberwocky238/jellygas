@@ -3,7 +3,7 @@
 
 use core::convert::Infallible;
 
-use jellygas::{Access, Backend, Binary, Code as Installed, Compare, Context, Flow, Graph, Here, Host, Isa, Language, Op, Rep, Source, Step, V};
+use jellygas::{Access, Backend, Binary, Code as Installed, Compare, Context, Flow, Graph, Here, Host, Isa, Language, Memory, Op, Rep, Source, Step, V};
 
 #[derive(Debug)]
 struct Stops;
@@ -178,7 +178,7 @@ impl Source for Code {
         let some = h.push(Op::Compare(Compare::Lt, zero, left), Rep::Bool);
         h.unless(some, |h| {
             let (f, cx) = (Self::bits(h, ask as *const () as u64), h.push(Op::Param(0), Rep::I64));
-            let asked = h.push(Op::Call(f, vec![cx]), Rep::I64);
+            let asked = h.push(Op::Call(f, vec![cx], Memory::ALL, None), Rep::I64);
             let zero = Self::bits(h, 0);
             let on = h.push(Op::Compare(Compare::Ne, asked, zero), Rep::Bool);
             h.return_unless(on, |h| Ok(Self::bits(h, STOPPED)))?;
