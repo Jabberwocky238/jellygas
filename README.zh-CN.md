@@ -148,6 +148,8 @@ build ──► optimize ──► expand ──► compile ──► 机器码 
 可能抛出的调用（带帧状态的 `Op::Call`）也是这样一个守卫：调用之后 `Context::thrown` 不是 0 就不成立。
 `Op::Room` 说明栈上的帧是否不低于 `Context::floor`；低于时怎么办由语言决定。
 
+安全点、抛出、栈检查和退出为什么是同一件事、接口要改成什么样，见[检查点](docs/checkpoints.zh-CN.md)（设计，还没实现）。
+
 ## 自己的字节码
 
 用来不靠任何语言单独测试引擎，也是 `Source` 和 `Stack` 的第一个使用者。`Program` 解释它，`Engine` 把函数或循环换成机器码；
