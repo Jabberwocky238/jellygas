@@ -614,6 +614,31 @@ fn expand_toy(g: &mut G) {
 }
 
 #[test]
+fn bits_there_and_back_are_the_value_unless_some_are_lost() {
+    let backend = Isa::default().backend();
+    let graph = |from: Rep, ways: &[Rep]| {
+        let mut g = G::default();
+        let a = g.push(0, Op::Param(1), from);
+        let x = ways.iter().fold(a, |x, &rep| g.push(0, Op::Convert(Convert::Bits, x), rep));
+        let twice = g.push(0, Op::Binary(Binary::Add, x, x), *ways.last().unwrap_or(&from));
+        g.push(0, Op::Return(twice), Rep::None);
+        g
+    };
+    let bytes = |g: &G| backend.compile(g, "f", 3, &Code::host()).expect("code").bytes().to_vec();
+    for (from, ways) in [(Rep::F64, &[Rep::I64, Rep::F64][..]), (Rep::F64, &[Rep::Word, Rep::I64, Rep::F64]), (Rep::F32, &[Rep::I32, Rep::F32])] {
+        let (direct, there) = (graph(from, &[]), graph(from, ways));
+        assert_eq!(bytes(&direct), bytes(&there), "{from:?} {ways:?}");
+        let (mut plain, mut round) = (Code::new(&direct), Code::new(&there));
+        for x in samples(from) {
+            assert!(same(from, plain.run(x, 0), round.run(x, 0)), "{from:?} {ways:?} {x:x}");
+        }
+    }
+    // The high half does not come back
+    let mut narrowed = Code::new(&graph(Rep::I64, &[Rep::I32, Rep::I64]));
+    assert_eq!(narrowed.run(0x1_0000_0003, 0), 6);
+}
+
+#[test]
 fn nodes_of_the_language_become_the_engines_also_where_a_block_is_split() {
     let mut g = G::default();
     let (left, join) = (g.add_block(), g.add_block());

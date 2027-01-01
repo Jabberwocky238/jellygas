@@ -849,7 +849,20 @@ impl<'g, 'c, L: Language> Lower<'g, 'c, L> {
         let x = self.value(a)?;
         let (ff, tf) = (Self::is_float(from), Self::is_float(to));
         let m: fn(&mut Out<'c>, ValueId, Ty) -> ValueId = match op {
-            Convert::Bits => return self.bits(x, from, to),
+            Convert::Bits => {
+                // There and back is the value itself, and costs a loop that carries it some cycles
+                let mut v = a;
+                while let Op::Convert(Convert::Bits, of) = self.g.inst(v).op
+                    && Self::integer(self.rep(of)) == Self::integer(to)
+                    && Self::integer(self.rep(v)) == Self::integer(to)
+                {
+                    v = of;
+                    if self.rep(v) == to {
+                        return self.value(v);
+                    }
+                }
+                return self.bits(x, from, to);
+            }
             Convert::Sext if from == Rep::I32 && to == Rep::I64 => Out::sext,
             Convert::IntToFloat if !ff && tf => Out::signed_to_float,
             Convert::UintToFloat if !ff && tf => Out::unsigned_to_float,
