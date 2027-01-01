@@ -1,7 +1,7 @@
 [package]
 name = "jellygas"
 description = "A speculative JIT engine for managed languages: a graph with frame states, its optimizer, machine code through mliruno, and the way back to the interpreter"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 # With the linking exception at the end of LICENSE, which SPDX has no name for
 license = "AGPL-3.0-only"
@@ -9,16 +9,16 @@ repository = "https://github.com/Jabberwocky238/jellygas"
 readme = "README.md"
 
 [dependencies]
-mliruno = { version = "=0.4.0-stage.5", default-features = false }
+mliruno = { version = "=0.4.0", default-features = false }
 functable = { version = "=0.4.0", default-features = false, features = ["std"] }
 
 # Code is generated for the architecture this is built for
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-mliruno = { version = "=0.4.0-stage.5", default-features = false, features = ["dialect-x86"] }
+mliruno = { version = "=0.4.0", default-features = false, features = ["dialect-x86"] }
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-mliruno = { version = "=0.4.0-stage.5", default-features = false, features = ["dialect-aarch64"] }
+mliruno = { version = "=0.4.0", default-features = false, features = ["dialect-aarch64"] }
 [target.'cfg(target_arch = "riscv64")'.dependencies]
-mliruno = { version = "=0.4.0-stage.5", default-features = false, features = ["dialect-riscv"] }
+mliruno = { version = "=0.4.0", default-features = false, features = ["dialect-riscv"] }
 
 [[bench]]
 name = "speed"
