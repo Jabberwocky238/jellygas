@@ -102,7 +102,7 @@ Machine code may take things for granted. `Here::assume` notes them while the gr
 
 ### Where functable is used
 
-- **The interpreter** (`steps.rs`): on loading, the handler of each instruction is picked from a `JumpTable` by operation × type. Handlers go to one another by tail calls (`become`, which needs nightly).
+- **The interpreter** (`steps.rs`): on loading, the handler of each instruction is picked from a `JumpTable` by operation × type. Each handler gives the next step, and a loop runs them eight at a time, so that the processor tells the jumps apart.
 - **Compiling**: `Engine::compile(&exec, &[(function, instruction)])` uses `Executor::scope` to generate machine code for several functions at once; building graphs and installing code happen one after another on the caller's thread.
 
 Each step was measured and kept only if it was faster. On an M-series Mac (`cargo bench`):
@@ -116,7 +116,7 @@ Each step was measured and kept only if it was faster. On an M-series Mac (`carg
 | list (making objects) | 2.32 ms | 1.50 ms |
 | fib (calls) | 8.8 ms | 5.7 ms |
 
-The table is from before the bytecode was redesigned; since then the handlers are as fast or faster (table: 5.3 ms). Compiling every function of the fixtures takes 23.7 ms on 1 thread, 14.1 on 2, 9.4 on 4 and 7.8 on 8.
+The table is from before the bytecode was redesigned; since then the handlers are as fast or faster (table: 6.2 ms). Going from handler to handler by tail calls, which only nightly Rust has, is 4 % faster than the loop. Compiling every function of the fixtures takes 23.7 ms on 1 thread, 14.1 on 2, 9.4 on 4 and 7.8 on 8.
 Fusing a comparison with the jump after it was tried: some programs got a tenth faster, others a tenth slower, so it was not kept.
 
 ## Status
