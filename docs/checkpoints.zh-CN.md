@@ -144,9 +144,9 @@ pub enum Then<L: Language> {
 | `Flag(位置)` | `Enter` `Back` | 这个字是 0 吗。位置是 `Context` 里的偏移，或从 `Context` 读出的指针，不能写死地址：多个线程共用一份机器码 | 新 |
 | `StackFloor` | `Enter` | 栈地址不低于下限吗 | `Room` `Context::floor` |
 | `Depth` | `Enter` | 层数还够吗 | `Link::room` |
-| `Thrown` | `Called` | `thrown` 是 0 吗 | `Call` 的帧状态、`Context::thrown` |
+| `Thrown` | 调用之后 | `thrown` 是 0 吗 | `Call` 的帧状态、`Context::thrown` |
 | `Stop` | 任意处 | 语言自己的条件 | `stop_if` `return_unless` |
-| `Sentinel(值)` | `Called` | 返回的不是这个值吗 | 新 |
+| `Sentinel(值)` | 调用之后 | 返回的不是这个值吗 | 新 |
 
 语言用元组拼出自己那一套；没有现成的就自己实现 `Pause` 或 `After`，如下面 Ruby 的 `VmStack`：
 
