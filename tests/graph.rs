@@ -217,53 +217,42 @@ fn nothing_is_stored_where_nothing_writes() {
 
 #[test]
 fn a_call_keeps_in_the_loop_only_what_reads_the_memory_it_writes() {
-    for (written, throws, outside) in [(VALUES, false, true), (VALUES, true, true), (Memory::NONE, true, true), (SHAPES, false, false), (Memory::ALL, true, false)] {
+    for (written, outside) in [(VALUES, true), (SHAPES, false), (Memory::ALL, false)] {
         let mut c = Counting::new();
         let within = state(&mut c.g, 5, &[c.i, c.p]);
         let guard = c.push(Op::Language(ToyNode::Has(c.p, within)), Rep::None);
-        let call = c.push(Op::Call(c.p, vec![c.p], written, throws.then_some(within)), Rep::I64);
+        let call = c.push(Op::Call(c.p, vec![c.p], written), Rep::I64);
         let c = c.close();
-        assert_eq!((c.is_outside(guard), c.is_inside(call)), (outside, true), "{written:?} {throws}");
-        assert_eq!(c.g.inst(call).op.frame_state(), throws.then_some(within));
+        assert_eq!((c.is_outside(guard), c.is_inside(call)), (outside, true), "{written:?}");
     }
 }
 
 #[test]
-fn whether_there_is_room_is_asked_in_every_round_and_only_when_somebody_wants_to_know() {
-    for used in [true, false] {
+fn whether_a_call_has_thrown_is_asked_in_every_round() {
+    // The flag is of memory the call does not say it writes: that it is asked where it stands does not hang on this
+    for (access, outside) in [(Access { memory: SHAPES, ..WORD }, false), (Access { memory: SHAPES, ..FIELD }, true)] {
         let mut c = Counting::new();
-        let room = c.push(Op::Room, Rep::Bool);
-        let fs = state(&mut c.g, 5, &[c.i]);
-        if used {
-            c.push(Op::Check(room, true, fs), Rep::None);
-        }
+        c.push(Op::Call(c.p, vec![c.p], VALUES), Rep::I64);
+        let flag = c.push(Op::Load(access, c.p, 0), Rep::I64);
+        let zero = c.push(Op::Bits(0), Rep::I64);
+        let fine = c.push(Op::Compare(Compare::Eq, flag, zero), Rep::Bool);
+        let within = state(&mut c.g, 5, &[c.i, c.p]);
+        let check = c.push(Op::Check(fine, true, within), Rep::None);
         let c = c.close();
-        assert_eq!((c.is_inside(room), c.is_outside(room)), (used, false));
+        assert_eq!((c.is_outside(flag), c.is_outside(check)), (outside, outside), "{access:?}");
     }
 }
 
 #[test]
-fn a_call_nobody_needs_goes_unless_it_writes_or_throws() {
-    for (written, throws, used, there) in [(Memory::NONE, false, false, false), (Memory::NONE, false, true, true), (Memory::NONE, true, false, true), (VALUES, false, false, true)] {
+fn a_call_nobody_needs_goes_unless_it_writes() {
+    for (written, used, there) in [(Memory::NONE, false, false), (Memory::NONE, true, true), (VALUES, false, true)] {
         let mut g: Graph<Toy> = Graph::default();
         let p = g.push(0, Op::Param(0), Rep::I64);
-        let fs = state(&mut g, 0, &[p]);
-        let call = g.push(0, Op::Call(p, vec![p], written, throws.then_some(fs)), Rep::I64);
+        let call = g.push(0, Op::Call(p, vec![p], written), Rep::I64);
         g.push(0, Op::Return(if used { call } else { p }), Rep::None);
         g.optimize();
-        assert_eq!(g.block(0).insts().contains(&call), there, "{written:?} {throws} {used}");
+        assert_eq!(g.block(0).insts().contains(&call), there, "{written:?} {used}");
     }
-}
-
-#[test]
-fn the_state_of_a_call_cannot_read_what_it_gives() {
-    let mut g: Graph<Toy> = Graph::default();
-    let p = g.push(0, Op::Param(0), Rep::I64);
-    let call = 1;
-    let fs = state(&mut g, 0, &[call]);
-    assert_eq!(g.push(0, Op::Call(p, Vec::new(), Memory::ALL, Some(fs)), Rep::I64), call);
-    g.push(0, Op::Return(p), Rep::None);
-    assert_eq!(g.verify(), Err(Invalid::Undefined(call, call)));
 }
 
 #[test]

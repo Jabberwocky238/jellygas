@@ -94,21 +94,21 @@ jellygas::native_fn! {
     }
 }
 
-// Ten times the word; throws for an odd one.
+// Ten times the word; throws for an odd one, which the word at an address tells.
 jellygas::native_fn! {
-    fn odd_throws(cx: *mut Context, x: u64) -> u64 {
-        unsafe { (*cx).thrown = x & 1 };
+    fn odd_throws(_: *mut Context, thrown: *mut u64, x: u64) -> u64 {
+        unsafe { *thrown = x & 1 };
         x * 10
     }
 }
 
 // Runs the machine code at an address with the word, and catches what comes out of it when that has the bit 2.
 jellygas::native_fn! {
-    fn nested(cx: *mut Context, at: u64, x: u64) -> u64 {
+    fn nested(cx: *mut Context, thrown: *mut u64, at: u64, x: u64) -> u64 {
         let f: jellygas::native_fn!(fn(*mut Context, u64, u64) -> u64) = unsafe { core::mem::transmute(at as usize as *const u8) };
         let gives = f(cx, x, 0);
         if x & 2 != 0 {
-            unsafe { (*cx).thrown = 0 };
+            unsafe { *thrown = 0 };
         }
         gives
     }
@@ -606,7 +606,7 @@ fn expand_toy(g: &mut G) {
                 },
                 |c| {
                     let f = c.push(Op::Bits(slow_sum as *const () as u64), Rep::I64);
-                    Some(c.push(Op::Call(f, vec![a, b], Memory::ALL, None), Rep::Word))
+                    Some(c.push(Op::Call(f, vec![a, b], Memory::ALL), Rep::Word))
                 },
             )
         }
@@ -647,83 +647,94 @@ fn nodes_of_the_language_become_the_engines_also_where_a_block_is_split() {
     assert_eq!(code.left(&g).1, [Some((slow_sum(first, first), Rep::Word))]);
 }
 
-/// One more than what the function gives for the context and these parameters; the call may throw, or nobody asks whether it has.
-fn calling(f: u64, params: &[u32], asks: bool) -> (G, V) {
+/// One more than what the function gives for the context, the address of its flag and these parameters; goes back when the flag is set after it.
+fn calling(f: u64, thrown: *mut u64, params: &[u32]) -> (G, V) {
     let mut g = G::default();
-    let cx = g.push(0, Op::Param(0), Rep::I64);
+    let (cx, flag) = (g.push(0, Op::Param(0), Rep::I64), g.push(0, Op::Bits(thrown as usize as u64), Rep::I64));
     let args: Vec<V> = params.iter().map(|&i| g.push(0, Op::Param(i), Rep::I64)).collect();
     let fs = state(&mut g, &args);
     let f = g.push(0, Op::Bits(f), Rep::I64);
-    let call = g.push(0, Op::Call(f, [&[cx], &args[..]].concat(), Memory::ALL, asks.then_some(fs)), Rep::I64);
-    g.note(call, 5);
+    let call = g.push(0, Op::Call(f, [&[cx, flag], &args[..]].concat(), Memory::ALL), Rep::I64);
+    let (x, zero) = (g.push(0, Op::Load(Access::WORD, flag, 0), Rep::I64), g.push(0, Op::Bits(0), Rep::I64));
+    let fine = g.push(0, Op::Compare(Compare::Eq, x, zero), Rep::Bool);
+    let check = g.push(0, Op::Check(fine, true, fs), Rep::None);
+    g.note(check, 5);
     let one = g.push(0, Op::Bits(1), Rep::I64);
     let sum = g.push(0, Op::Binary(Binary::Add, call, one), Rep::I64);
     g.push(0, Op::Return(sum), Rep::None);
     g.verify().expect("a graph");
-    (g, call)
+    (g, check)
 }
 
 #[test]
-fn a_call_that_throws_goes_back_with_its_state_and_another_goes_on() {
-    let (g, call) = calling(odd_throws as *const () as u64, &[1], true);
+fn a_call_that_throws_goes_back_and_another_goes_on() {
+    let mut flag = Box::new(0);
+    let thrown = &raw mut *flag;
+    let (g, check) = calling(odd_throws as *const () as u64, thrown, &[1]);
     let mut code = Code::new(&g);
     for x in [4, 7, 8, 9] {
         let gives = code.run(x, 0);
+        let set = unsafe { *thrown };
         if x % 2 == 0 {
-            assert_eq!((gives, code.cx.thrown), (10 * x + 1, 0));
+            assert_eq!((gives, set), (10 * x + 1, 0));
         } else {
-            assert_eq!((gives, code.cx.thrown), (RESUMED, 1), "who goes on finds it");
-            assert_eq!((code.left(&g), code.exit().exit.why), ((call, vec![Some((x, Rep::I64))]), 5));
+            assert_eq!((gives, set), (RESUMED, 1), "who goes on finds it");
+            assert_eq!((code.left(&g), code.exit().exit.why), ((check, vec![Some((x, Rep::I64))]), 5));
         }
     }
-    let mut code = Code::new(&calling(odd_throws as *const () as u64, &[1], false).0);
-    assert_eq!(code.run(7, 0), 71, "without a state it is not looked at");
 }
 
 #[test]
 fn a_call_a_node_becomes_says_why_it_goes_back() {
-    for why in [Some(9), None] {
-        let mut g = G::default();
-        let a = g.push(0, Op::Param(1), Rep::I64);
-        let fs = state(&mut g, &[a]);
-        let x = g.push(0, Op::Language(ToyNode::Untag(a, fs)), Rep::I64);
-        g.push(0, Op::Return(x), Rep::None);
-        g.expand(|n, c| {
-            let ToyNode::Untag(a, fs) = *n else { return None };
-            let (cx, f) = (c.push(Op::Param(0), Rep::I64), c.push(Op::Bits(odd_throws as *const () as u64), Rep::I64));
-            let call = c.push(Op::Call(f, vec![cx, a], Memory::ALL, Some(fs)), Rep::I64);
-            if let Some(why) = why {
-                c.note(call, why);
-            }
-            Some(call)
-        });
-        let mut code = Code::new(&g);
-        assert_eq!(code.run(4, 0), 40);
-        assert_eq!((code.run(7, 0), code.exit().exit.why), (RESUMED, why.unwrap_or(0)));
-        assert_eq!(code.left(&g).1, [Some((7, Rep::I64))]);
-    }
+    let mut flag = Box::new(0);
+    let thrown = &raw mut *flag;
+    let mut g = G::default();
+    let a = g.push(0, Op::Param(1), Rep::I64);
+    let fs = state(&mut g, &[a]);
+    let x = g.push(0, Op::Language(ToyNode::Untag(a, fs)), Rep::I64);
+    g.push(0, Op::Return(x), Rep::None);
+    g.expand(|n, c| {
+        let ToyNode::Untag(a, fs) = *n else { return None };
+        let [f, flag, zero] = [odd_throws as *const () as u64, thrown as usize as u64, 0].map(|x| c.push(Op::Bits(x), Rep::I64));
+        let cx = c.push(Op::Param(0), Rep::I64);
+        let call = c.push(Op::Call(f, vec![cx, flag, a], Memory::ALL), Rep::I64);
+        let x = c.push(Op::Load(Access::WORD, flag, 0), Rep::I64);
+        let fine = c.push(Op::Compare(Compare::Eq, x, zero), Rep::Bool);
+        c.check(fine, true, fs, 9);
+        Some(call)
+    });
+    let mut code = Code::new(&g);
+    assert_eq!(code.run(4, 0), 40);
+    assert_eq!((code.run(7, 0), code.exit().exit.why), (RESUMED, 9));
+    assert_eq!(code.left(&g).1, [Some((7, Rep::I64))]);
 }
 
 #[test]
 fn what_is_thrown_in_machine_code_below_reaches_the_code_above_unless_it_is_caught_between() {
-    let inner = Code::new(&calling(odd_throws as *const () as u64, &[1], true).0);
-    let (g, call) = calling(nested as *const () as u64, &[2, 1], true);
+    let mut flag = Box::new(0);
+    let thrown = &raw mut *flag;
+    let inner = Code::new(&calling(odd_throws as *const () as u64, thrown, &[1]).0);
+    let (g, check) = calling(nested as *const () as u64, thrown, &[2, 1]);
     let mut code = Code::new(&g);
     let at = inner.at as usize as u64;
     // Again after each: nothing is left of it
     for _ in 0..2 {
-        assert_eq!((code.run(4, at), code.cx.thrown), (42, 0), "nothing is thrown");
-        assert_eq!((code.run(3, at), code.cx.thrown), (RESUMED + 1, 0), "the inner code goes back, and the outer goes on");
-        assert_eq!((code.run(5, at), code.cx.thrown), (RESUMED, 1), "both go back");
-        assert_eq!(code.left(&g), (call, vec![Some((at, Rep::I64)), Some((5, Rep::I64))]));
+        for (x, gives, set, why) in [(4, 42, 0, "nothing is thrown"), (3, RESUMED + 1, 0, "the inner code goes back, and the outer goes on"), (5, RESUMED, 1, "both go back")] {
+            assert_eq!((code.run(x, at), unsafe { *thrown }), (gives, set), "{why}");
+        }
+        assert_eq!(code.left(&g), (check, vec![Some((at, Rep::I64)), Some((5, Rep::I64))]));
     }
 }
 
 #[test]
 fn there_is_room_from_the_floor_up() {
+    let mut word = Box::new(0u64);
+    let floor = &raw mut *word;
     let mut g = G::default();
-    g.reserve(2);
-    let (at, room) = (g.push(0, Op::Reserved(0), Rep::I64), g.push(0, Op::Room, Rep::Bool));
+    g.reserve(1);
+    let (at, p) = (g.push(0, Op::Reserved(0), Rep::I64), g.push(0, Op::Bits(floor as usize as u64), Rep::I64));
+    let least = g.push(0, Op::Load(Access::WORD, p, 0), Rep::I64);
+    let room = g.push(0, Op::Compare(Compare::LeU, least, at), Rep::Bool);
     let room = g.push(0, Op::Convert(Convert::Bits, room), Rep::I64);
     // The address of words has its low bits clear
     let both = g.push(0, Op::Binary(Binary::Or, at, room), Rep::I64);
@@ -731,7 +742,7 @@ fn there_is_room_from_the_floor_up() {
     let mut code = Code::new(&g);
     let mut frame = 0;
     for (round, off) in [0, -8, -1, 0, 1, 8].into_iter().enumerate() {
-        code.cx.floor = if round == 0 { 0 } else { u64::wrapping_add_signed(frame, off) };
+        unsafe { *floor = if round == 0 { 0 } else { u64::wrapping_add_signed(frame, off) } };
         let x = code.run(0, 0);
         if round == 0 {
             frame = x & !1;
@@ -739,14 +750,12 @@ fn there_is_room_from_the_floor_up() {
         assert_eq!(x & !1, frame, "every round has its frame at the same place");
         assert_eq!(x & 1 == 1, round == 0 || off <= 0, "{off} from the frame");
     }
-    for (floor, room) in [(0, 1), (u64::MAX, 0)] {
-        code.cx.floor = floor;
-        assert_eq!(code.run(0, 0) & 1, room);
-    }
+    unsafe { *floor = u64::MAX };
+    assert_eq!(code.run(0, 0) & 1, 0);
 }
 
 #[test]
-fn who_has_reserved_nothing_can_ask_for_room_and_goes_back_without_an_address() {
+fn who_goes_back_gives_the_address_of_what_is_reserved_if_anything_is() {
     jellygas::native_fn! {
         fn reserved(_: *mut Context, at: u64) -> u64 {
             at
@@ -755,18 +764,17 @@ fn who_has_reserved_nothing_can_ask_for_room_and_goes_back_without_an_address() 
     for words in [0, 1] {
         let mut g = G::default();
         g.reserve(words);
-        let a = g.push(0, Op::Param(1), Rep::I64);
+        let (a, zero) = (g.push(0, Op::Param(1), Rep::I64), g.push(0, Op::Bits(0), Rep::I64));
         let fs = state(&mut g, &[a]);
-        let room = g.push(0, Op::Room, Rep::Bool);
-        g.push(0, Op::Check(room, true, fs), Rep::None);
+        let some = g.push(0, Op::Compare(Compare::Ne, a, zero), Rep::Bool);
+        g.push(0, Op::Check(some, true, fs), Rep::None);
         g.push(0, Op::Return(a), Rep::None);
         let mut code = Code::new(&g);
         let host = Host { resume: reserved as *const () as usize, first: code.installed.next_exit(), ..Code::host() };
         let made = Isa::default().backend().compile(&g, "f", 3, &host).expect("code");
         code.at = code.installed.install(made).expect("memory");
         assert_eq!(code.run(7, 0), 7);
-        code.cx.floor = u64::MAX;
-        assert_eq!(code.run(7, 0) != 0, words != 0);
+        assert_eq!(code.run(0, 0) != 0, words != 0);
     }
 }
 
@@ -851,7 +859,7 @@ fn attempt(g: &mut G) {
             },
             |c| {
                 let f = c.push(Op::Bits(slow_sum as *const () as u64), Rep::I64);
-                Some(c.push(Op::Call(f, vec![a, b], Memory::ALL, None), Rep::I64))
+                Some(c.push(Op::Call(f, vec![a, b], Memory::ALL), Rep::I64))
             },
         )
     });

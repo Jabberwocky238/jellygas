@@ -1,6 +1,8 @@
 //! The builder, for a language whose registers have no types.
 
-use jellygas::{Binary, Code as Installed, Compare, Context, Convert, Fact, Flow, Graph, Here, Host, Isa, Language, Node, Op, Rep, Slot, Source, Step, V};
+use core::mem::offset_of;
+
+use jellygas::{Access, Binary, Code as Installed, Compare, Context, Convert, Fact, Flow, Graph, Here, Host, Isa, Language, Node, Op, Rep, Slot, Source, Step, V};
 
 #[derive(Clone, Debug)]
 struct Check(V, u32);
@@ -45,7 +47,7 @@ enum I {
     Return(usize),
     /// The result of the code, called with a register.
     Inline(usize, usize, &'static [Self]),
-    /// Whether the stack has room, as an integer.
+    /// Whether the stack has room, as an integer: the frame is not below what the context has as its own.
     Room(usize),
 }
 
@@ -120,7 +122,10 @@ impl Source for Code {
                 h.set(d, v);
             }
             I::Room(d) => {
-                let room = h.push(Op::Room, Rep::Bool);
+                h.reserve(1);
+                let (cx, frame) = (h.push(Op::Param(0), Rep::I64), h.push(Op::Reserved(0), Rep::I64));
+                let floor = h.push(Op::Load(Access::WORD, cx, i32::try_from(offset_of!(Context<u64>, own)).expect("near")), Rep::I64);
+                let room = h.push(Op::Compare(Compare::LeU, floor, frame), Rep::Bool);
                 let v = h.push(Op::Convert(Convert::Bits, room), Rep::I32);
                 h.set(d, v);
             }
@@ -271,24 +276,24 @@ fn a_call_that_is_gone_into_has_both_frames() {
 #[test]
 fn a_call_that_is_gone_into_has_the_room_of_the_code_it_is_in() {
     jellygas::native_fn! {
-        fn never(_: *mut Context) -> u64 {
+        fn never(_: *mut Context<u64>) -> u64 {
             unreachable!("nothing goes back")
         }
     }
     use I::{Add, Inline, Return, Room};
     // 1 when the caller has room, and 2 when the callee has
     let g = build(vec![Room(1), Inline(2, 0, &[Room(0), Return(0)]), Add(2, 2, 2), Add(0, 1, 2), Return(0)]);
-    assert_eq!(ops(&g).filter(|x| matches!(x.1, Op::Room)).count(), 2);
+    assert_eq!(ops(&g).filter(|x| matches!(x.1, Op::Reserved(0))).count(), 2);
     let never = never as *const () as usize;
-    let made = Isa::default().backend().compile(&g, "f", 2, &Host { resume: never, poll: never, first: 0, values: <Context>::AT }).expect("code");
+    let made = Isa::default().backend().compile(&g, "f", 2, &Host { resume: never, poll: never, first: 0, values: Context::<u64>::AT }).expect("code");
     let mut code = Installed::new().expect("a code cache");
-    let f: jellygas::native_fn!(fn(*mut Context, u64) -> u64) = unsafe { core::mem::transmute(code.install(made).expect("memory")) };
-    let mut cx = Box::new(Context::new(1_000_000));
+    let f: jellygas::native_fn!(fn(*mut Context<u64>, u64) -> u64) = unsafe { core::mem::transmute(code.install(made).expect("memory")) };
+    let mut cx = Box::new(Context::with(1_000_000, 0));
     // Looks for the highest floor with room: both have it up to the same address
     let (mut room, mut none) = (0, u64::MAX);
     while none - room > 1 {
         let floor = room + (none - room) / 2;
-        cx.floor = floor;
+        cx.own = floor;
         match f(&raw mut *cx, 0) {
             3 => room = floor,
             0 => none = floor,

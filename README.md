@@ -149,8 +149,6 @@ Why safepoints, throws, stack checks and exits are one thing, and how to write t
 Machine code is a function of the C calling convention (on x86-64 Windows the System V one; `native_fn!` declares functions and pointers that fit): parameters and result are 64-bit words, and the first parameter is the address of the `Context`.
 When a guard fails, it writes the values the frame state needs to `Context::values` and the number of the exit to `Context::exit`, then calls `Host::resume`.
 What the interpreter then arrives at is the function's result, so the caller need not tell the two apart.
-A call that may throw (`Op::Call` with a frame state) is such a guard too: it fails when `Context::thrown` is not 0 after the call.
-`Op::Room` tells whether the frame on the stack is not below `Context::floor`; what happens when it is, is up to the language.
 
 ## The engine's own bytecode
 

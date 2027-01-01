@@ -39,7 +39,7 @@
 | **Luau** | `cb.interrupt` 是否为空；另有 GC 阈值 | 调运行时；协程被中断就退出，否则接着跑 | — | — | 每个检查可选：去某个块、退回 VM、直接中止 |
 | **PHP** | `vm_interrupt` | 能退出就退出，否则跳去中断处理 | VM 栈剩余空间 | 标志：`EG(exception)` | 带标记：要不要再编、要不要先释放操作数 |
 | **MoarVM**（Raku） | `gc_status` | 调运行时 | — | — | 单点退出，或让栈上所有帧都退出 |
-| **j8** | 指令预算 | 调运行时，再定 | C 栈地址 | 标志：`thrown` | 就地接着解释，结果当返回值 |
+| **j8** | 指令预算 | 调运行时，再定 | C 栈地址 | 标志：`pending` | 就地接着解释，结果当返回值 |
 
 "—"表示这次没有查。Perl 5 核心里没有找到可用的 JIT，只查到 2010 年前后的试验。
 它的解释器也是同一形状：查 `PL_sig_pending`，`die` 用 `longjmp`，子程序按层数计深度（只警告，不拦）。
@@ -50,7 +50,7 @@
 
 **1. 一个字可以回答许多问题。**
 CPython 把 GIL、信号、异步异常、GC 等 9 件事放进 `eval_breaker`，热路只读一次；出了事再看是哪一件。
-所以不要给每件事加一条检查，要让它们共用一个字。j8 的"抛出了"和"这段机器码作废了"共用 `thrown`，也是这个道理。
+所以不要给每件事加一条检查，要让它们共用一个字。引擎的 `Link::call` 也这样："抛出了"和"这段机器码作废了"共用 `Shared::leave`。
 
 **2. 问题是什么，由语言定；怎么问，由引擎定。**
 预算、标志、地址、计数，热路上都是"读一个字，比一下"。引擎不必知道那个字是什么意思。
@@ -92,16 +92,16 @@ PHP 的 `EXIT_TO_VM`、ZJIT 的 `recompile` 参数都在做这个区分。
 | 停止标志 | `Op::Budget` 保证每轮重读：要叫停就把 `Context::budget` 写成 0。也可以 `Load` 自己的字 |
 | 冷路先问运行时 | `Here::unless` 里调用，可以改寄存器 |
 | 返回值表示抛出 | `Call`、`Compare`、`Check`，状态用 `state_called` |
-| 标志表示抛出 | `Call` 带状态；或者读自己的字再 `Check` |
+| 标志表示抛出 | `Call` 之后 `Load` 自己的字，用 `Access::WORD` 就不会被外提；再 `Compare`、`Check` |
 | 数层数 | 层数放在 `Context::own`，`Load`、`Compare`、`Check` |
-| 比栈地址 | `Op::Room`；或者 `Op::Reserved(0)` 和自己的下限比 |
+| 比栈地址 | `reserve(1)`，拿 `Op::Reserved(0)` 和自己的下限 `Compare`，再 `Check` |
 | 不带状态地结束 | `Here::stop_if`、`Here::return_unless` |
 | 调用前公布帧状态 | `reserve` 几个字，`Store` 状态编号和值 |
-| 说明为什么退出 | `note` |
+| 说明为什么退出 | 构图时 `Here::note`，展开时 `Cursor::check` |
 
 ## 5. 量过的
 
-2026-12-31，M5 Max，jellygas `6ded582`，只用公开接口。
+2026-12-31，M5 Max，jellygas `6ded582`，只用公开接口。`Call` 带状态和 `Op::Room` 因为没有更快，量过以后删了。
 
 | 试了什么 | 结果 |
 |---|---|

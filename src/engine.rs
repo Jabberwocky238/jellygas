@@ -172,6 +172,8 @@ impl Policy for After {
 #[repr(C)]
 struct Shared {
     cx: Context,
+    /// Not 0 when machine code is not to go on after a call: what it called has trapped, or it is outdated.
+    leave: u64,
     /// The functions that run.
     depth: u64,
     engine: *const (),
@@ -212,7 +214,12 @@ impl Link {
             h.push(Op::Store(Access::WORD, cx, Self::value(i)?, word), Rep::None);
         }
         let [code, f, level] = [self.call as u64, f.into(), h.level().into()].map(|x| h.push(Op::Bits(x), Rep::I64));
-        Ok(h.push(Op::Call(code, vec![cx, f, level], Memory::ALL, Some(after)), rep))
+        let x = h.push(Op::Call(code, vec![cx, f, level], Memory::ALL), rep);
+        let leave = h.push(Op::Load(Access::WORD, cx, Self::field(offset_of!(Shared, leave))), Rep::I64);
+        let none = h.push(Op::Bits(0), Rep::I64);
+        let fine = h.push(Op::Compare(Compare::Eq, leave, none), Rep::Bool);
+        h.push(Op::Check(fine, true, after), Rep::None);
+        Ok(x)
     }
 
     /// Goes back when there is no room for one more function: before a call that is gone into.
@@ -334,7 +341,7 @@ pub struct Engine<'b, I: Interpreter, P> {
     relying: RefCell<BTreeMap<Assumption<I>, Vec<Number>>>,
     /// The machine code that has not returned yet, the innermost last, and whether it is outdated.
     running: RefCell<Vec<(Number, bool)>>,
-    /// Why `Context::thrown` is not 0: the trap, or else, as the code that called is outdated, what the call has given.
+    /// Why `Shared::leave` is not 0: the trap, or else what the call has given.
     trap: Cell<Option<I::Trap>>,
     result: Cell<u64>,
     exits: Cell<u64>,
@@ -355,7 +362,7 @@ where
             policy,
             background: None,
             done: Arc::new(Inbox::new()),
-            shared: Box::new(UnsafeCell::new(Shared { cx: Context::new(0), depth: 0, engine: core::ptr::null() })),
+            shared: Box::new(UnsafeCell::new(Shared { cx: Context::new(0), leave: 0, depth: 0, engine: core::ptr::null() })),
             stack: RefCell::new(Stack::new(usize::MAX, usize::MAX)),
             args: Cell::default(),
             code: RefCell::new(Code::new()?),
@@ -514,7 +521,7 @@ where
     pub fn run(&mut self, f: u32, args: &[u64], fuel: i64) -> Result<u64, I::Trap> {
         assert!(self.interpreter.accepts(f, args), "function {f} does not take {args:x?}");
         let this = core::ptr::from_ref(self).cast();
-        self.shared(|s| (s.cx.budget, s.cx.thrown, s.depth, s.engine) = (fuel, 0, 0, this));
+        self.shared(|s| (s.cx.budget, s.leave, s.depth, s.engine) = (fuel, 0, 0, this));
         self.invoke(f, args)
     }
 
@@ -615,7 +622,7 @@ where
 
     /// The trap of the call that machine code or `native` waited for.
     fn trapped(&self) -> Option<I::Trap> {
-        self.shared(|s| s.cx.thrown = 0);
+        self.shared(|s| s.leave = 0);
         self.trap.take()
     }
 
@@ -757,7 +764,7 @@ where
     fn answer(&self, x: Result<u64, I::Trap>) -> u64 {
         x.unwrap_or_else(|t| {
             self.trap.set(Some(t));
-            self.shared(|s| s.cx.thrown = 1);
+            self.shared(|s| s.leave = 1);
             0
         })
     }
@@ -872,7 +879,7 @@ native_fn! {
         e.shared(|s| s.depth -= level);
         if let (Ok(x), Some((_, true))) = (&x, e.running.borrow().last()) {
             e.result.set(*x);
-            e.shared(|s| s.cx.thrown = 1);
+            e.shared(|s| s.leave = 1);
         }
         e.answer(x)
     }
