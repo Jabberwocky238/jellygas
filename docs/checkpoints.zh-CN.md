@@ -87,26 +87,31 @@ PHP 的 `EXIT_TO_VM`、ZJIT 的 `recompile` 参数都在做这个区分。
 ### 4.1 引擎提供位置，语言提供问题
 
 ```rust
-/// 引擎在这些位置来问语言
+/// 进函数和回边。只在构图时出现，所以拿得到寄存器
 pub enum Place {
-    /// 进函数；内联进来的调用也算
+    /// 内联进来的调用也算
     Enter { inlined: bool },
     /// 跳回同一条或更早的指令
     Back,
-    /// 调用之后。`last`：是不是这条指令的最后一次调用
-    Called { value: V, last: bool },
 }
 
-/// 一个可以插拔的检查
-pub trait Checkpoint<L: Language> {
+pub trait Pause<S: Source> {
     /// 为真就是没事；这个位置不用问就给 `None`，不生成任何代码
-    fn fine(&self, place: Place, at: &mut dyn Site<L>) -> Option<V>;
+    fn fine(&self, place: Place, here: &mut Here<'_, S>) -> Option<V>;
 
-    /// 不对时走的冷路，可以是任意一段代码
-    fn cold(&self, place: Place, at: &mut dyn Site<L>) -> Then<L>;
+    /// 不对时走的冷路，可以是任意一段代码，也可以改寄存器：与热路合流时由引擎补 phi
+    fn cold(&self, place: Place, here: &mut Here<'_, S>) -> Then<S::Language>;
+}
+
+/// 调用之后。构图和展开时都会出现，所以不能改寄存器
+pub trait After<L: Language> {
+    /// `last`：是不是这条指令的最后一次调用
+    fn fine(&self, value: V, last: bool, at: &mut dyn Site<L>) -> Option<V>;
+
+    fn cold(&self, value: V, last: bool, at: &mut dyn Site<L>) -> Then<L>;
 
     /// 退出用的帧状态；`usual` 是按位置选的缺省
-    fn state(&self, _place: Place, usual: Fs) -> Fs {
+    fn state(&self, usual: Fs) -> Fs {
         usual
     }
 }
@@ -126,8 +131,8 @@ pub enum Then<L: Language> {
   j8 的运行时调用多半在展开时才出现，所以两个阶段都要能提问。
 - **冷路是代码，不只是一次调用**：wasm 问完以后还要重读内存基址，有的语言要把返回值写进寄存器。
 - **分工**：语言说怎样算没事、冷路做什么；分块、冷热摆放、缺省的帧状态、合并相同的出口归引擎。
-- **`last`**：一条指令里有几次调用时，中间那次之后只能问"抛出了吗"。
-  "这段机器码作废了吗"要留到最后一次，因为中间没有能接着跑的状态。
+- **`last`**：一条指令里有几次调用时，中间那次之后没有能接着跑的状态，所以作废要留到最后一次再处理。
+  抛出和作废共用一个字时，中间那次的冷路要先分清：抛出就 `Leave`；只是作废就 `GoOnIf` 真，**不清标志**。
 
 ### 4.2 现成的检查件
 
@@ -143,7 +148,7 @@ pub enum Then<L: Language> {
 | `Stop` | 任意处 | 语言自己的条件 | `stop_if` `return_unless` |
 | `Sentinel(值)` | `Called` | 返回的不是这个值吗 | 新 |
 
-语言用元组拼出自己那一套；没有现成的就自己实现 `Checkpoint`，如下面 Ruby 的 `VmStack`：
+语言用元组拼出自己那一套；没有现成的就自己实现 `Pause` 或 `After`，如下面 Ruby 的 `VmStack`：
 
 ```rust
 // j8
@@ -216,6 +221,7 @@ pub trait Publish<L: Language> {
 - 每个检查件都有正例（触发）和反例（不触发），解释执行和机器码结果一致。
 - `()` 与手写的无检查版本，机器码逐字节相同。
 - j8 换成 `(Fuel, StackFloor, Thrown)` 后，热路不变长。只比热路，因为出口要存的值可能不同。
+- 一条指令里有两次调用，中间那次之后代码已作废：这条指令照常做完，最后一次调用之后才退出，结果不丢。
 - j8 现有的用法一样不少：展开时的调用、调用前的状态、wasm 的陷阱返回和重读基址，各有一条测试。
 - 用 `Flag`、`Depth`、`Sentinel` 在 RustPython 上跑通一个函数，期间不改引擎。
 
